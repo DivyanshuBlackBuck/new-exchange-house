@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose draws all UI; this window theme only controls the system bars before Compose starts.
+         AppCompat parent is required for per-app language switching via AppCompatDelegate. -->
+    <style name="Theme.NewExchangeHouse" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/warm_ivory</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
+    <style name="Theme.NewExchangeHouse.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/warm_ivory</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.NewExchangeHouse</item>
+    </style>
+</resources>

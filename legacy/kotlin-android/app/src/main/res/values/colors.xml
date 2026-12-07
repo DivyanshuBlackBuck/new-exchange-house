@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="walnut_brown">#FF8B5E3C</color>
+    <color name="warm_ivory">#FFF6F1E7</color>
+    <color name="champagne_gold">#FFD4AF37</color>
+    <color name="dark_background">#FF1A1A1A</color>
+    <color name="dark_card">#FF2A2A2A</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

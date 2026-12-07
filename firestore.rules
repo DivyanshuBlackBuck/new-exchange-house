@@ -1,0 +1,359 @@
+rules_version = '2';
+
+// New Exchange House — Firestore Security Rules (Spark plan, no Cloud Functions).
+//
+// Principles
+//  * Default deny: anything not matched below is refused.
+//  * Every business record lives under businesses/{bid}/… and is readable/writable only by
+//    ACTIVE members of that business, according to their role.
+//  * Financial records (journal_entries, audit_logs) are append-only: no update, no delete.
+//    Corrections are new "reversal" entries.
+//  * Business creation and invite redemption are validated atomically with getAfter()/existsAfter().
+//
+// Known limitation (no trusted backend on Spark): rules cannot loop, so they verify an entry's
+// declared totals (totalDebitPaise == totalCreditPaise), its shape, author, type/role and size —
+// but cannot re-add every line. The app validates every line before writing and re-validates
+// every downloaded entry before importing it. See FIREBASE_SETUP.md → "Security limitations".
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function businessPath(bid) { return /databases/$(database)/documents/businesses/$(bid); }
+    function memberPath(bid, u) { return /databases/$(database)/documents/businesses/$(bid)/members/$(u); }
+    function invitePath(code) { return /databases/$(database)/documents/invites/$(code); }
+
+    function isMember(bid) {
+      return signedIn()
+        && exists(memberPath(bid, uid()))
+        && get(memberPath(bid, uid())).data.active == true;
+    }
+    function myRole(bid) { return get(memberPath(bid, uid())).data.role; }
+    function hasRole(bid, roles) { return isMember(bid) && myRole(bid) in roles; }
+    function isOwner(bid) { return hasRole(bid, ['owner']); }
+    function financeRoles() { return ['owner', 'manager', 'accountant']; }
+    function staffRoles() { return ['manager', 'sales', 'inventory', 'accountant']; }
+
+    function optString(v, max) { return v == null || (v is string && v.size() <= max); }
+
+    // Which roles may create which kind of financial entry.
+    function postingRoles(type) {
+      return type in ['opening_balance', 'capital', 'drawings', 'transfer', 'reversal', 'consignment_payout', 'expense']
+          ? financeRoles()
+        : type in ['sale', 'sale_return', 'customer_receipt', 'refund']
+          ? ['owner', 'manager', 'accountant', 'sales']
+        : type in ['purchase', 'purchase_return', 'supplier_payment', 'second_hand_purchase']
+          ? ['owner', 'manager', 'accountant', 'inventory']
+        : type == 'stock_adjustment'
+          ? ['owner', 'manager', 'inventory']
+        : [];
+    }
+
+    // Which roles may create which kind of business document (mirrors DOC_CREATE_ROLES in the app).
+    function documentRoles(docType) {
+      return docType in ['sale', 'sale_return']
+          ? ['owner', 'manager', 'accountant', 'sales']
+        : docType in ['purchase', 'purchase_return', 'second_hand_purchase', 'consignment_intake', 'consignment_return']
+          ? ['owner', 'manager', 'accountant', 'inventory']
+        : docType == 'stock_adjustment'
+          ? ['owner', 'manager', 'inventory']
+        : docType == 'void'
+          ? financeRoles()
+        : [];
+    }
+
+    // Which roles may create/edit which kind of master record (mirrors RECORD_EDIT_ROLES in the app).
+    function recordRoles(kind) {
+      return kind in ['product', 'category']
+          ? ['owner', 'manager', 'accountant', 'inventory']
+        : kind == 'party'
+          ? ['owner', 'manager', 'accountant', 'sales', 'inventory']
+        : kind == 'order'
+          ? ['owner', 'manager', 'sales', 'inventory']
+        : kind == 'expense_category'
+          ? financeRoles()
+        : [];
+    }
+
+    // Journal entry types a non-finance role may read besides its own (mirrors READABLE_ENTRY_TYPES).
+    function readableTypes(role) {
+      return role == 'sales'
+          ? ['sale', 'sale_return', 'customer_receipt', 'refund', 'reversal']
+        : role == 'inventory'
+          ? ['purchase', 'purchase_return', 'supplier_payment', 'second_hand_purchase', 'stock_adjustment', 'reversal']
+        : [];
+    }
+
+    // ---------- users ----------
+    match /users/{userId} {
+      allow get: if signedIn() && uid() == userId;
+      allow create, update: if signedIn() && uid() == userId
+        && request.resource.data.uid == userId
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'activeBusinessId', 'createdAt'])
+        && optString(request.resource.data.get('displayName', null), 80)
+        // A user may only point at a business they are (or are becoming, in the same batch) a member of.
+        && (request.resource.data.get('activeBusinessId', null) == null
+            || existsAfter(memberPath(request.resource.data.activeBusinessId, userId)));
+      allow delete: if false;
+
+      // Per-user preferences (theme, language). Private to the user.
+      match /private/{docId} {
+        allow get: if signedIn() && uid() == userId;
+        allow create, update: if signedIn() && uid() == userId && docId == 'preferences'
+          && request.resource.data.keys().hasOnly(['theme', 'language'])
+          && request.resource.data.get('theme', 'system') in ['system', 'light', 'dark']
+          && request.resource.data.get('language', 'en') in ['en', 'hi'];
+        allow delete: if false;
+      }
+    }
+
+    // ---------- invites (top level, looked up by secret code) ----------
+    match /invites/{code} {
+      // Any signed-in user may look up a code they were given; codes are 10 random chars and expire.
+      allow get: if signedIn();
+      // Listing is only for the business's owner/manager (the query must filter on businessId).
+      allow list: if signedIn() && hasRole(resource.data.businessId, ['owner', 'manager']);
+
+      allow create: if signedIn()
+        && request.resource.data.code == code
+        && code.size() == 10
+        && hasRole(request.resource.data.businessId, ['owner', 'manager'])
+        && request.resource.data.role in staffRoles()
+        // Managers cannot create other managers.
+        && (myRole(request.resource.data.businessId) == 'owner' || request.resource.data.role != 'manager')
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdBy == uid()
+        && request.resource.data.usedBy == null
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt < request.time + duration.value(8, 'd')
+        && request.resource.data.businessName is string
+        && request.resource.data.keys().hasOnly(['code', 'businessId', 'businessName', 'role', 'createdBy', 'createdAt', 'expiresAt', 'status', 'usedBy']);
+
+      allow update: if signedIn() && (
+        // Redeem: only together with creating the redeemer's own membership (same transaction).
+        (
+          resource.data.status == 'pending'
+          && resource.data.expiresAt > request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'usedBy', 'usedAt'])
+          && request.resource.data.status == 'used'
+          && request.resource.data.usedBy == uid()
+          && request.resource.data.usedAt == request.time
+          && !exists(memberPath(resource.data.businessId, uid()))
+          && existsAfter(memberPath(resource.data.businessId, uid()))
+        )
+        ||
+        // Revoke: owner/manager of that business.
+        (
+          resource.data.status == 'pending'
+          && hasRole(resource.data.businessId, ['owner', 'manager'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && request.resource.data.status == 'revoked'
+        )
+      );
+      allow delete: if false;
+    }
+
+    // ---------- businesses ----------
+    match /businesses/{bid} {
+      function validBusiness(d) {
+        return d.name is string && d.name.size() > 0 && d.name.size() <= 80
+          && optString(d.get('address', null), 300)
+          && optString(d.get('phone', null), 20)
+          && optString(d.get('email', null), 120)
+          && optString(d.get('gstin', null), 15)
+          && d.invoicePrefix is string && d.invoicePrefix.size() > 0 && d.invoicePrefix.size() <= 8
+          && d.lowStockThreshold is int && d.lowStockThreshold >= 0 && d.lowStockThreshold <= 9999
+          && (d.get('defaultTaxBps', 0) is int && d.get('defaultTaxBps', 0) >= 0 && d.get('defaultTaxBps', 0) <= 2800)
+          && optString(d.get('invoiceNote', null), 300)
+          && optString(d.get('upiId', null), 60);
+      }
+
+      allow get: if isMember(bid);
+      allow list: if false;
+
+      // Created in one batch with the founder's owner membership.
+      allow create: if signedIn()
+        && request.resource.data.id == bid
+        && request.resource.data.ownerUid == uid()
+        && request.resource.data.currency == 'INR'
+        && getAfter(memberPath(bid, uid())).data.role == 'owner'
+        && validBusiness(request.resource.data);
+
+      allow update: if isOwner(bid)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['name', 'address', 'phone', 'email', 'gstin', 'invoicePrefix', 'lowStockThreshold', 'defaultTaxBps', 'invoiceNote', 'upiId', 'updatedAt'])
+        && validBusiness(request.resource.data);
+      allow delete: if false;
+
+      // ----- members -----
+      match /members/{memberId} {
+        // You can always read your own membership (even to learn it doesn't exist yet).
+        allow get: if signedIn() && (uid() == memberId || isMember(bid));
+        allow list: if isMember(bid);
+
+        allow create: if signedIn()
+          && memberId == uid()
+          && request.resource.data.uid == memberId
+          && request.resource.data.businessId == bid
+          && request.resource.data.active == true
+          && request.resource.data.keys().hasOnly(['uid', 'businessId', 'role', 'displayName', 'email', 'active', 'inviteCode', 'joinedAt'])
+          && (
+            // Founder: business is being created in the same batch with this user as owner.
+            (
+              request.resource.data.role == 'owner'
+              && request.resource.data.inviteCode == null
+              && !exists(businessPath(bid))
+              && getAfter(businessPath(bid)).data.ownerUid == uid()
+            )
+            ||
+            // Staff: redeeming a valid invite for exactly this business and role, in the same transaction.
+            (
+              request.resource.data.role in staffRoles()
+              && request.resource.data.inviteCode is string
+              && get(invitePath(request.resource.data.inviteCode)).data.status == 'pending'
+              && get(invitePath(request.resource.data.inviteCode)).data.expiresAt > request.time
+              && getAfter(invitePath(request.resource.data.inviteCode)).data.usedBy == uid()
+              && getAfter(invitePath(request.resource.data.inviteCode)).data.businessId == bid
+              && getAfter(invitePath(request.resource.data.inviteCode)).data.role == request.resource.data.role
+            )
+          );
+
+        // Only the owner changes other members' role / access. The owner's own record is locked.
+        allow update: if isOwner(bid)
+          && memberId != uid()
+          && resource.data.role != 'owner'
+          && request.resource.data.role in staffRoles()
+          && request.resource.data.active is bool
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'active', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      // ----- branches (multi-branch ready) -----
+      match /branches/{branchId} {
+        allow get, list: if isMember(bid);
+        allow create, update: if signedIn()
+          && getAfter(memberPath(bid, uid())).data.role == 'owner'
+          && getAfter(memberPath(bid, uid())).data.active == true
+          && request.resource.data.businessId == bid
+          && request.resource.data.id == branchId
+          && request.resource.data.name is string && request.resource.data.name.size() <= 80;
+        allow delete: if false;
+      }
+
+      // ----- journal entries: append-only financial ledger -----
+      match /journal_entries/{entryId} {
+        // Finance roles read everything; other staff read their own entries plus the entry types
+        // their job needs (queries must filter on createdBy or on type). Reading a non-existent id
+        // (resource == null) reveals nothing.
+        allow get: if hasRole(bid, financeRoles())
+          || (isMember(bid) && (resource == null || resource.data.createdBy == uid()
+                                || resource.data.type in readableTypes(myRole(bid))));
+        allow list: if hasRole(bid, financeRoles())
+          || (isMember(bid) && (resource.data.createdBy == uid() || resource.data.type in readableTypes(myRole(bid))));
+
+        allow create: if isMember(bid)
+          && myRole(bid) in postingRoles(request.resource.data.type)
+          && request.resource.data.keys().hasOnly([
+               'id', 'businessId', 'branchId', 'type', 'epochDay', 'amountPaise', 'sourceId', 'narration',
+               'reversesEntryId', 'createdBy', 'createdAtMillis', 'totalDebitPaise', 'totalCreditPaise',
+               'lines', 'schemaVersion', 'syncedAt'])
+          && request.resource.data.id == entryId
+          && request.resource.data.businessId == bid
+          && request.resource.data.branchId is string
+          && request.resource.data.createdBy == uid()
+          && request.resource.data.createdAtMillis is int
+          && request.resource.data.epochDay is int
+          && request.resource.data.amountPaise is int && request.resource.data.amountPaise >= 0
+          && request.resource.data.totalDebitPaise is int
+          && request.resource.data.totalDebitPaise > 0
+          && request.resource.data.totalDebitPaise == request.resource.data.totalCreditPaise
+          && request.resource.data.lines is list
+          && request.resource.data.lines.size() >= 2 && request.resource.data.lines.size() <= 200
+          && optString(request.resource.data.get('narration', null), 500)
+          && request.resource.data.schemaVersion == 1
+          && request.resource.data.syncedAt == request.time
+          // A reversal must point to an existing entry of this business.
+          && (request.resource.data.get('reversesEntryId', null) == null
+              || (request.resource.data.type == 'reversal'
+                  && exists(/databases/$(database)/documents/businesses/$(bid)/journal_entries/$(request.resource.data.reversesEntryId))));
+        allow update, delete: if false;
+      }
+
+      // ----- business documents: immutable (sales, purchases, second-hand, consignment, voids) -----
+      // Readable by every active member (staff need them for stock); created only by allowed roles.
+      match /documents/{docId} {
+        allow get, list: if isMember(bid);
+        allow create: if isMember(bid)
+          && myRole(bid) in documentRoles(request.resource.data.docType)
+          && request.resource.data.keys().hasOnly([
+               'id', 'businessId', 'branchId', 'docType', 'epochDay', 'number', 'partyId', 'journalEntryId', 'refId', 'body',
+               'createdBy', 'createdAtMillis', 'schemaVersion', 'syncedAt'])
+          && request.resource.data.id == docId
+          && request.resource.data.businessId == bid
+          && request.resource.data.branchId is string
+          && request.resource.data.createdBy == uid()
+          && request.resource.data.createdAtMillis is int
+          && request.resource.data.epochDay is int
+          && request.resource.data.body is map
+          && (!('items' in request.resource.data.body) || (request.resource.data.body.items is list && request.resource.data.body.items.size() <= 40))
+          && optString(request.resource.data.get('number', null), 40)
+          && optString(request.resource.data.get('partyId', null), 64)
+          && optString(request.resource.data.get('journalEntryId', null), 80)
+          && optString(request.resource.data.get('refId', null), 64)
+          && (request.resource.data.docType != 'void' || request.resource.data.refId is string)
+          && request.resource.data.schemaVersion == 1
+          && request.resource.data.syncedAt == request.time;
+        allow update, delete: if false;
+      }
+
+      // ----- master records: editable, last-writer-wins, never deleted (deactivated instead) -----
+      match /records/{recordId} {
+        function validRecord(d) {
+          return d.keys().hasOnly(['id', 'businessId', 'kind', 'data', 'active', 'updatedAtMillis', 'updatedBy', 'createdAtMillis', 'schemaVersion', 'syncedAt'])
+            && d.id == recordId
+            && d.businessId == bid
+            && d.kind in ['product', 'category', 'party', 'order', 'expense_category']
+            && d.data is map && d.data.size() <= 40
+            && d.data.name is string && d.data.name.size() <= 120
+            && d.active is bool
+            && d.updatedAtMillis is int
+            && d.createdAtMillis is int
+            && d.updatedBy == uid()
+            && d.schemaVersion == 1
+            && d.syncedAt == request.time;
+        }
+        allow get, list: if isMember(bid);
+        allow create: if isMember(bid)
+          && myRole(bid) in recordRoles(request.resource.data.kind)
+          && validRecord(request.resource.data);
+        allow update: if isMember(bid)
+          && myRole(bid) in recordRoles(resource.data.kind)
+          && validRecord(request.resource.data)
+          && request.resource.data.kind == resource.data.kind
+          && request.resource.data.createdAtMillis == resource.data.createdAtMillis;
+        allow delete: if false;
+      }
+
+      // ----- audit log: append-only -----
+      match /audit_logs/{logId} {
+        allow get, list: if hasRole(bid, financeRoles());
+        allow create: if isMember(bid)
+          && request.resource.data.keys().hasOnly([
+               'id', 'businessId', 'userId', 'action', 'recordType', 'recordId', 'timestampMillis',
+               'before', 'after', 'reason', 'schemaVersion', 'syncedAt'])
+          && request.resource.data.id == logId
+          && request.resource.data.businessId == bid
+          && request.resource.data.userId == uid()
+          && request.resource.data.action is string && request.resource.data.action.size() <= 64
+          && optString(request.resource.data.get('before', null), 4000)
+          && optString(request.resource.data.get('after', null), 4000)
+          && optString(request.resource.data.get('reason', null), 500)
+          && request.resource.data.syncedAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+  }
+}
