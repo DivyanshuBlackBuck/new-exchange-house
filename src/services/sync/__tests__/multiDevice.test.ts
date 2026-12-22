@@ -26,7 +26,7 @@ let clock = 1_000;
 async function device(remote: FakeRemote, uid: string, role: Role) {
   const db = await createTestDb();
   const repo = createBusinessRepository(db, () => undefined, () => ++clock);
-  const ctx: Ctx = { repo, businessId: 'b1', uid, role, today: TODAY, invoicePrefix: 'NEH', lowStockThreshold: 2, now: () => ++clock };
+  const ctx: Ctx = { repo, businessId: 'b1', uid, role, today: TODAY, invoicePrefix: 'NEH', lowStockThreshold: 2, now: () => ++clock, division: 'NEW', divisions: ['NEW', 'OLD'] };
   const engine = createSyncEngine(db, remote, () => ++clock);
   const ledger = createLedgerRepository(db, () => undefined);
   return { db, repo, ctx, sync: () => engine.run('b1', uid), position: async () => position(await ledger.nets('b1', null, TODAY, null)) };

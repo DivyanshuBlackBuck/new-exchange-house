@@ -1,10 +1,12 @@
 import type { SqlDb } from './db';
+import { classifyUnassigned } from '@/features/divisions/classify';
 
 /**
  * Versioned schema. Each migration runs once, in order, inside a transaction; the version is kept
  * in PRAGMA user_version. Never drop or recreate tables with unsynced financial data.
  */
-export const MIGRATIONS: string[] = [
+export type Migration = string | ((tx: SqlDb) => Promise<void>);
+export const MIGRATIONS: Migration[] = [
   // v1 — Phase 1
   `
   CREATE TABLE IF NOT EXISTS journal_entries (
@@ -153,6 +155,23 @@ export const MIGRATIONS: string[] = [
     createdAtMillis INTEGER NOT NULL
   );
   `,
+
+  // v3 — two divisions (NEW / OLD furniture) under one business. Additive only: existing rows keep
+  // everything they had; divisionId is filled in only where it is certain (see classify.ts).
+  async (tx) => {
+    await tx.exec(`
+      ALTER TABLE journal_entries ADD COLUMN divisionId TEXT;
+      ALTER TABLE journal_lines ADD COLUMN divisionId TEXT;
+      ALTER TABLE documents ADD COLUMN divisionId TEXT;
+      ALTER TABLE records ADD COLUMN divisionId TEXT;
+      CREATE INDEX IF NOT EXISTS ix_jl_business_div_acct_day ON journal_lines(businessId, divisionId, accountCode, entryEpochDay);
+      CREATE INDEX IF NOT EXISTS ix_jl_business_div_acct_party ON journal_lines(businessId, divisionId, accountCode, partyId);
+      CREATE INDEX IF NOT EXISTS ix_je_business_div_day ON journal_entries(businessId, divisionId, entryEpochDay);
+      CREATE INDEX IF NOT EXISTS ix_doc_business_div_type ON documents(businessId, divisionId, docType, entryEpochDay);
+      CREATE INDEX IF NOT EXISTS ix_rec_business_kind_div ON records(businessId, kind, divisionId);
+    `);
+    await classifyUnassigned(tx);
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;
@@ -162,7 +181,9 @@ export async function migrate(db: SqlDb): Promise<void> {
   const current = row?.user_version ?? 0;
   for (let v = current; v < MIGRATIONS.length; v++) {
     await db.transaction(async (tx) => {
-      await tx.exec(MIGRATIONS[v]);
+      const m = MIGRATIONS[v];
+      if (typeof m === 'string') await tx.exec(m);
+      else await m(tx);
       await tx.exec(`PRAGMA user_version = ${v + 1}`);
     });
   }

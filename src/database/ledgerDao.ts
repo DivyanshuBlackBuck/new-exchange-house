@@ -15,18 +15,18 @@ export interface SyncOpRow {
 export async function insertEntry(tx: SqlDb, dto: JournalEntryDto, synced: boolean): Promise<boolean> {
   const r = await tx.run(
     `INSERT OR IGNORE INTO journal_entries
-     (id, businessId, branchId, type, entryEpochDay, amountPaise, sourceId, narration, reversesEntryId, createdBy, createdAtMillis, synced)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [dto.id, dto.businessId, dto.branchId, dto.type, dto.epochDay, dto.amountPaise, dto.sourceId, dto.narration,
+     (id, businessId, branchId, divisionId, type, entryEpochDay, amountPaise, sourceId, narration, reversesEntryId, createdBy, createdAtMillis, synced)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [dto.id, dto.businessId, dto.branchId, dto.divisionId ?? null, dto.type, dto.epochDay, dto.amountPaise, dto.sourceId, dto.narration,
       dto.reversesEntryId, dto.createdBy, dto.createdAtMillis, synced ? 1 : 0],
   );
   if (r.changes === 0) return false;
   for (let i = 0; i < dto.lines.length; i++) {
     const l = dto.lines[i];
     await tx.run(
-      `INSERT INTO journal_lines (entryId, lineNo, businessId, entryEpochDay, entryType, createdBy, accountCode, debitPaise, creditPaise, partyId, tag)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      [dto.id, i, dto.businessId, dto.epochDay, dto.type, dto.createdBy, l.a, l.d, l.c, l.p, l.t],
+      `INSERT INTO journal_lines (entryId, lineNo, businessId, divisionId, entryEpochDay, entryType, createdBy, accountCode, debitPaise, creditPaise, partyId, tag)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [dto.id, i, dto.businessId, l.v ?? dto.divisionId ?? null, dto.epochDay, dto.type, dto.createdBy, l.a, l.d, l.c, l.p, l.t],
     );
   }
   return true;
@@ -68,65 +68,66 @@ export const ledgerDao = {
 
   markSynced: (db: SqlDb, id: string) => db.run('UPDATE journal_entries SET synced = 1 WHERE id = ?', [id]),
 
-  nets: (db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null) =>
+  nets: (db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null, division: string | null = null) =>
     db.all<{ accountCode: string; netPaise: number }>(
       `SELECT accountCode, SUM(debitPaise) - SUM(creditPaise) AS netPaise FROM journal_lines
-       WHERE businessId = ? AND entryEpochDay BETWEEN ? AND ? AND (? IS NULL OR createdBy = ?)
+       WHERE businessId = ? AND entryEpochDay BETWEEN ? AND ? AND (? IS NULL OR createdBy = ?) AND (? IS NULL OR divisionId = ?)
        GROUP BY accountCode`,
-      [businessId, fromDay, toDay, createdBy, createdBy],
+      [businessId, fromDay, toDay, createdBy, createdBy, division, division],
     ),
 
-  partyNets: (db: SqlDb, businessId: string, accountCode: string) =>
+  partyNets: (db: SqlDb, businessId: string, accountCode: string, division: string | null = null) =>
     db.all<{ partyId: string | null; netPaise: number }>(
       `SELECT partyId, SUM(debitPaise) - SUM(creditPaise) AS netPaise FROM journal_lines
-       WHERE businessId = ? AND accountCode = ? GROUP BY partyId`,
-      [businessId, accountCode],
+       WHERE businessId = ? AND accountCode = ? AND (? IS NULL OR divisionId = ?) GROUP BY partyId`,
+      [businessId, accountCode, division, division],
     ),
 
-  dailyNets: (db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null) =>
+  dailyNets: (db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null, division: string | null = null) =>
     db.all<{ entryEpochDay: number; accountCode: string; netPaise: number }>(
       `SELECT entryEpochDay, accountCode, SUM(debitPaise) - SUM(creditPaise) AS netPaise FROM journal_lines
-       WHERE businessId = ? AND entryEpochDay BETWEEN ? AND ? AND (? IS NULL OR createdBy = ?)
+       WHERE businessId = ? AND entryEpochDay BETWEEN ? AND ? AND (? IS NULL OR createdBy = ?) AND (? IS NULL OR divisionId = ?)
        GROUP BY entryEpochDay, accountCode`,
-      [businessId, fromDay, toDay, createdBy, createdBy],
+      [businessId, fromDay, toDay, createdBy, createdBy, division, division],
     ),
 
   /** Document amounts per type, excluding entries that were reversed (cancelled). */
-  amountByType: (db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null) =>
+  amountByType: (db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null, division: string | null = null) =>
     db.all<{ type: string; amountPaise: number }>(
       `SELECT e.type AS type, SUM(e.amountPaise) AS amountPaise FROM journal_entries e
-       WHERE e.businessId = ? AND e.entryEpochDay BETWEEN ? AND ? AND (? IS NULL OR e.createdBy = ?)
+       WHERE e.businessId = ? AND e.entryEpochDay BETWEEN ? AND ? AND (? IS NULL OR e.createdBy = ?) AND (? IS NULL OR e.divisionId = ?)
          AND NOT EXISTS (SELECT 1 FROM journal_entries r WHERE r.reversesEntryId = e.id)
        GROUP BY e.type`,
-      [businessId, fromDay, toDay, createdBy, createdBy],
+      [businessId, fromDay, toDay, createdBy, createdBy, division, division],
     ),
 
   /** Money actually received from customers (Cash/Bank/UPI debits on sales & receipts, not reversed). */
-  async moneyReceived(db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null): Promise<number> {
+  async moneyReceived(db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null, division: string | null = null): Promise<number> {
     const r = await db.first<{ total: number }>(
       `SELECT COALESCE(SUM(l.debitPaise), 0) AS total FROM journal_lines l
        WHERE l.businessId = ? AND l.entryEpochDay BETWEEN ? AND ?
          AND l.accountCode IN ('1000','1010','1020') AND l.entryType IN ('sale','customer_receipt')
-         AND (? IS NULL OR l.createdBy = ?)
+         AND (? IS NULL OR l.createdBy = ?) AND (? IS NULL OR l.divisionId = ?)
          AND NOT EXISTS (SELECT 1 FROM journal_entries r WHERE r.reversesEntryId = l.entryId)`,
-      [businessId, fromDay, toDay, createdBy, createdBy],
+      [businessId, fromDay, toDay, createdBy, createdBy, division, division],
     );
     return r?.total ?? 0;
   },
 
-  recent: (db: SqlDb, businessId: string, limit: number, createdBy: string | null) =>
-    db.all<{ id: string; type: string; entryEpochDay: number; amountPaise: number; narration: string; reversed: number }>(
-      `SELECT e.id, e.type, e.entryEpochDay, e.amountPaise, e.narration,
+  recent: (db: SqlDb, businessId: string, limit: number, createdBy: string | null, division: string | null = null) =>
+    db.all<{ id: string; type: string; entryEpochDay: number; amountPaise: number; narration: string; reversed: number; divisionId: string | null }>(
+      `SELECT e.id, e.type, e.entryEpochDay, e.amountPaise, e.narration, e.divisionId,
               EXISTS (SELECT 1 FROM journal_entries r WHERE r.reversesEntryId = e.id) AS reversed
-       FROM journal_entries e WHERE e.businessId = ? AND (? IS NULL OR e.createdBy = ?)
+       FROM journal_entries e WHERE e.businessId = ? AND (? IS NULL OR e.createdBy = ?) AND (? IS NULL OR e.divisionId = ?)
        ORDER BY e.entryEpochDay DESC, e.createdAtMillis DESC LIMIT ?`,
-      [businessId, createdBy, createdBy, limit],
+      [businessId, createdBy, createdBy, division, division, limit],
     ),
 
-  async entryCount(db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null): Promise<number> {
+  async entryCount(db: SqlDb, businessId: string, fromDay: number, toDay: number, createdBy: string | null, division: string | null = null): Promise<number> {
     const r = await db.first<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM journal_entries WHERE businessId = ? AND entryEpochDay BETWEEN ? AND ? AND (? IS NULL OR createdBy = ?)`,
-      [businessId, fromDay, toDay, createdBy, createdBy],
+      `SELECT COUNT(*) AS n FROM journal_entries WHERE businessId = ? AND entryEpochDay BETWEEN ? AND ? AND (? IS NULL OR createdBy = ?)
+         AND (? IS NULL OR divisionId = ?)`,
+      [businessId, fromDay, toDay, createdBy, createdBy, division, division],
     );
     return r?.n ?? 0;
   },

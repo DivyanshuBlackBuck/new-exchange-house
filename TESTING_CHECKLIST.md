@@ -45,7 +45,7 @@ interface the phone uses with `expo-sqlite`. Workflow tests call the **same func
 | App role maps (`roles.ts`) equal the role functions in `firestore.rules`; uploaded fields equal the rules' allow-lists | `rulesContract.test.ts` |
 | Every translation key used on any screen exists in English and Hindi | `localization/__tests__/coverage.test.ts` |
 
-## Firestore Security Rules (`rules-tests/rules.test.mjs`, 35 tests in the emulator)
+## Firestore Security Rules (`rules-tests/rules.test.mjs`, 45 tests in the emulator)
 
 Phase 1 (28): isolation, atomic business creation, invites, owner-only role changes, role-based posting,
 immutable ledger and audit log, allow-lists, integer amounts, server timestamps, private preferences.
@@ -94,8 +94,29 @@ Money, accounts and reports
 Orders, alerts, staff, backup
 16. 👤 New order for tomorrow with advance ₹1,000 → "Create invoice" → advance applied; mark delivered.
 17. 👤 Alerts → switch on daily reminders → allow notifications → a summary notification appears (once per day).
-18. 👤 Invite a sales staff member → their phone: Sell tab, no costs, no accounts, no backup; their sale appears on the owner's phone after sync; owner sees their activity in Team → history icon.
+18. 👤 A new sign-up (joins as sales staff) → their phone: Sell tab, no costs, no accounts, no backup; their sale appears on the owner's phone after sync; owner sees their activity in Team → history icon.
 19. 👤 Backup → create backup file → save to Drive. On a second phone (same owner, fresh install) → restore → preview → data appears; restoring again adds 0.
 20. 👤 Airplane mode → make 3 sales → "3 changes waiting" → reconnect → uploaded; second phone receives them.
 21. 👤 Hindi + dark theme on all new screens; customer and product names stay as typed.
 22. 👤 Tablet / landscape → side rail, centred content.
+
+## Divisions (manual, after deploying the new rules)
+
+- [ ] Switch Combined / New / Old on the dashboard; the choice is kept after restarting the app.
+- [ ] In Combined, a new sale/purchase/expense/payment cannot be saved until a division is chosen.
+- [ ] A bill with a New item refuses an Old item ("This bill is for New furniture…").
+- [ ] Shared rent 60/40: cash goes down once; New P&L shows 60 %, Old shows 40 %; Combined shows 100 %.
+- [ ] Buy 2 used items from one seller; add a repair to one; sell it; the used-items report shows profit for that
+      item only, and the estimated margin of the other item is not counted as profit.
+- [ ] Owner sets a staff member to New only; they see only New figures and cannot record Old or shared entries.
+- [ ] Owner: More → Classify old records lists only records that could not be classified automatically.
+
+## Sign-in (manual, after deploying the new rules)
+
+- [ ] Sign up with name, email, password (e.g. 123456), confirm password and mobile number; the app opens as Sales.
+- [ ] Owner: Team → pencil → change the new user's role/divisions or deactivate; a deactivated user is locked out.
+- [ ] Sign out; sign in with the email; sign out; sign in with the full name (any capitals or extra spaces).
+- [ ] Wrong password, and a name that does not exist, both show "Incorrect name, email or password."
+- [ ] Two accounts with the same name: signing in with the name asks for the email.
+- [ ] Close and reopen the app: still signed in. Forgot password sends the reset email.
+- [ ] Owner (admin@gmail.com) signs in with email, then with the owner name; all owner menus are present.

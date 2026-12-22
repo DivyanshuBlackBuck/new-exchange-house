@@ -1,4 +1,4 @@
-import { ACCOUNTS } from '@/features/accounting/ledger';
+import { ACCOUNTS, type Division } from '@/features/accounting/ledger';
 import { type Payment, PostingRules } from '@/features/accounting/postingRules';
 import { type BusinessDocument, type BusinessRecord, type ConsignmentBody, type Condition, type ProductData, CONDITIONS } from '@/features/documents/types';
 import { MAIN_BRANCH_ID } from '@/types/models';
@@ -8,7 +8,7 @@ import { newId } from '@/utils/ids';
 import { type Paise, add, mul, sub, sumBy } from '@/utils/money';
 import { balances } from './balances';
 import { emptyParty, emptyProduct, nextRecord, validateParty, validateProduct } from './catalog';
-import { type Ctx, Invalid, checkDate, checkPayments, checkText, deny, metaOf, nowOf, paid, run } from './context';
+import { type Ctx, Invalid, assertDivision, checkDate, checkPayments, checkText, deny, metaOf, nowOf, paid, run, txDivision } from './context';
 
 export interface ConsignmentInput {
   opId: string; date: EpochDay; number: string;
@@ -29,6 +29,7 @@ export interface ConsignmentInput {
 export function createConsignment(ctx: Ctx, c: ConsignmentInput) {
   return run(async () => {
     if (!can(ctx.role, 'manage_consignment') || !canCreateDoc(ctx.role, 'consignment_intake') || !canEditRecord(ctx.role, 'product')) throw deny();
+    const division = txDivision(ctx);
     checkDate(ctx, c.date);
     checkText('terms', c.terms, 500);
     if (!CONDITIONS.includes(c.product.condition)) throw new Invalid('condition', 'invalid_format');
@@ -50,7 +51,7 @@ export function createConsignment(ctx: Ctx, c: ConsignmentInput) {
     const pd: ProductData = {
       ...emptyProduct(), name: c.product.name.trim(), categoryId: c.product.categoryId, condition: c.product.condition,
       description: c.product.description.trim(), taxBps: c.product.taxBps, ownership: 'consignment', pricePaise: c.expectedPricePaise,
-      costPaise: 0, sourcePartyId: owner.id, consignmentId: docId,
+      costPaise: 0, sourcePartyId: owner.id, consignmentId: docId, division,
     };
     validateProduct(pd);
     records.push(nextRecord(ctx, 'product', productId, pd, true, null));
@@ -61,7 +62,7 @@ export function createConsignment(ctx: Ctx, c: ConsignmentInput) {
     await ctx.repo.commit({
       opId: c.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'consignment.create', records,
       documents: [{
-        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'consignment_intake', date: c.date, number: c.number,
+        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'consignment_intake', date: c.date, number: c.number,
         partyId: owner.id, journalEntryId: null, refId: null, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
       }],
       audit: { recordType: 'consignment', recordId: docId, after: { product: pd.name, owner: owner.data.name, ownerAmount: c.ownerAmountPerUnitPaise, qty: c.qty } },
@@ -78,12 +79,13 @@ export function returnConsignment(ctx: Ctx, r: { opId: string; consignmentId: st
     checkText('reason', r.reason, 300);
     const intake = await ctx.repo.getDocument<'consignment_intake'>(r.consignmentId);
     if (!intake || intake.docType !== 'consignment_intake' || intake.voided) throw new Invalid('consignment', 'required');
+    const division = assertDivision(ctx, intake.division);
     if (!Number.isSafeInteger(r.qty) || r.qty <= 0) throw new Invalid('qty', 'invalid_format');
     const b = intake.body as ConsignmentBody;
     await ctx.repo.commit({
       opId: r.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'consignment.return',
       documents: [{
-        id: r.opId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'consignment_return', date: r.date, number: intake.number,
+        id: r.opId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'consignment_return', date: r.date, number: intake.number,
         partyId: intake.partyId, journalEntryId: null, refId: intake.id, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
         body: { consignmentId: intake.id, productId: b.productId, productName: b.productName, qty: r.qty, reason: r.reason.trim() },
       }],
@@ -107,15 +109,21 @@ export function payOwner(ctx: Ctx, p: { opId: string; ownerId: string; consignme
     if (amount <= 0) throw new Invalid('amount', 'required');
     const owner = await ctx.repo.getRecord<'party'>(p.ownerId);
     if (!owner || owner.kind !== 'party') throw new Invalid('owner', 'required');
-    const due = await balances.ownerDue(ctx.repo, ctx.businessId, owner.id, p.consignmentId);
+    // Paid in the consignment's own division (or the chosen division for an owner-level payout).
+    let division: Division;
+    if (p.consignmentId) {
+      const intake = await ctx.repo.getDocument(p.consignmentId);
+      division = assertDivision(ctx, intake?.division);
+    } else division = txDivision(ctx);
+    const due = await balances.ownerDue(ctx.repo, ctx.businessId, owner.id, p.consignmentId, division);
     if (amount > due) throw new Invalid('amount', 'exceeds_due');
     // Without a chosen consignment, the payout settles the owner's oldest open consignments first,
     // so every item's own balance stays correct.
     let allocation: string | null | { consignmentId: string | null; amount: Paise }[] = p.consignmentId;
     if (!p.consignmentId) {
-      const intakes = (await ctx.repo.listDocuments(ctx.businessId, { types: ['consignment_intake'], partyId: owner.id }))
+      const intakes = (await ctx.repo.listDocuments(ctx.businessId, { types: ['consignment_intake'], partyId: owner.id, division }))
         .sort((a, b) => a.date - b.date || a.createdAtMillis - b.createdAtMillis);
-      const byTag = new Map((await ctx.repo.tagNets(ctx.businessId, ACCOUNTS.OWNER_PAYABLE.code, owner.id)).map((r) => [r.tag, -r.netPaise]));
+      const byTag = new Map((await ctx.repo.tagNets(ctx.businessId, ACCOUNTS.OWNER_PAYABLE.code, owner.id, division)).map((r) => [r.tag, -r.netPaise]));
       let left = amount;
       const parts: { consignmentId: string | null; amount: Paise }[] = [];
       for (const d of intakes) {
@@ -128,7 +136,7 @@ export function payOwner(ctx: Ctx, p: { opId: string; ownerId: string; consignme
       if (left > 0) parts.push({ consignmentId: null, amount: left });
       allocation = parts;
     }
-    const e = PostingRules.consignmentPayout(metaOf(ctx, p.opId, p.date, p.consignmentId, p.note?.trim() || `Payout to ${owner.data.name}`), owner.id, payments, allocation);
+    const e = PostingRules.consignmentPayout(metaOf(ctx, p.opId, p.date, p.consignmentId, p.note?.trim() || `Payout to ${owner.data.name}`, division), owner.id, payments, allocation);
     await ctx.repo.commit({
       opId: p.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'consignment.payout', entries: [e],
       audit: { recordType: 'consignment', recordId: p.consignmentId ?? owner.id, after: { amount, remaining: sub(due, amount) } },

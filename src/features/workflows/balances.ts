@@ -1,33 +1,40 @@
-import { ACCOUNTS } from '@/features/accounting/ledger';
+import { ACCOUNTS, type Division } from '@/features/accounting/ledger';
 import type { BusinessRepository } from '@/repositories/businessRepository';
 import { type Paise, add, sub } from '@/utils/money';
 
 const code = (k: keyof typeof ACCOUNTS) => ACCOUNTS[k].code;
 
-async function net(repo: BusinessRepository, businessId: string, account: keyof typeof ACCOUNTS, partyId: string): Promise<Paise> {
-  const rows = await repo.partyNets(businessId, code(account));
+/** `division` null = combined (both divisions); NEW / OLD = only that division's ledger. */
+async function net(repo: BusinessRepository, businessId: string, account: keyof typeof ACCOUNTS, partyId: string, division: Division | null): Promise<Paise> {
+  const rows = await repo.partyNets(businessId, code(account), null, division);
   return rows.find((r) => r.partyId === partyId)?.netPaise ?? 0;
 }
 
-/** Party balances, always from the ledger (never a stored number). Positive = amount outstanding. */
+/**
+ * Party balances, always from the ledger (never a stored number). Positive = amount outstanding.
+ * A party is shared by both divisions, but its balances are kept PER DIVISION: a payment recorded in
+ * NEW only ever settles the NEW balance. The combined balance is simply NEW + OLD (no double count).
+ */
 export const balances = {
   /** What the customer owes us (negative = we owe them / credit note). */
-  customerDue: (repo: BusinessRepository, bid: string, partyId: string) => net(repo, bid, 'RECEIVABLES', partyId),
+  customerDue: (repo: BusinessRepository, bid: string, partyId: string, division: Division | null = null) => net(repo, bid, 'RECEIVABLES', partyId, division),
   /** Unused advance we hold for the customer. */
-  customerAdvance: async (repo: BusinessRepository, bid: string, partyId: string) => -(await net(repo, bid, 'CUSTOMER_ADVANCES', partyId)) || 0,
-  /** What we owe a supplier / second-hand seller. */
-  supplierDue: async (repo: BusinessRepository, bid: string, partyId: string) => -(await net(repo, bid, 'PAYABLES', partyId)) || 0,
+  customerAdvance: async (repo: BusinessRepository, bid: string, partyId: string, division: Division | null = null) =>
+    -(await net(repo, bid, 'CUSTOMER_ADVANCES', partyId, division)) || 0,
+  /** What we owe a dealer / second-hand seller / repair vendor. */
+  supplierDue: async (repo: BusinessRepository, bid: string, partyId: string, division: Division | null = null) =>
+    -(await net(repo, bid, 'PAYABLES', partyId, division)) || 0,
   /** What we owe a consignment owner, in total or for one consignment. */
-  async ownerDue(repo: BusinessRepository, bid: string, partyId: string, consignmentId: string | null = null): Promise<Paise> {
-    if (!consignmentId) return -(await net(repo, bid, 'OWNER_PAYABLE', partyId)) || 0;
-    const rows = await repo.tagNets(bid, code('OWNER_PAYABLE'), partyId);
+  async ownerDue(repo: BusinessRepository, bid: string, partyId: string, consignmentId: string | null = null, division: Division | null = null): Promise<Paise> {
+    if (!consignmentId) return -(await net(repo, bid, 'OWNER_PAYABLE', partyId, division)) || 0;
+    const rows = await repo.tagNets(bid, code('OWNER_PAYABLE'), partyId, division);
     return -(rows.find((r) => r.tag === consignmentId)?.netPaise ?? 0) || 0;
   },
   /** Balance per party on an account, in the account's normal direction (asset +, liability +). */
-  async allParties(repo: BusinessRepository, bid: string, account: 'RECEIVABLES' | 'PAYABLES' | 'OWNER_PAYABLE' | 'CUSTOMER_ADVANCES'): Promise<Map<string, Paise>> {
+  async allParties(repo: BusinessRepository, bid: string, account: 'RECEIVABLES' | 'PAYABLES' | 'OWNER_PAYABLE' | 'CUSTOMER_ADVANCES', division: Division | null = null): Promise<Map<string, Paise>> {
     const sign = account === 'RECEIVABLES' ? 1 : -1;
     const m = new Map<string, Paise>();
-    for (const r of await repo.partyNets(bid, code(account))) if (r.partyId) m.set(r.partyId, sign * r.netPaise || 0);
+    for (const r of await repo.partyNets(bid, code(account), null, division)) if (r.partyId) m.set(r.partyId, sign * r.netPaise || 0);
     return m;
   },
 };
@@ -59,9 +66,9 @@ export function allocateDues(docs: OpenDoc[], taggedNet: Map<string, Paise>, unt
 }
 
 /** Dues per document for one party on a control account (RECEIVABLES for invoices, PAYABLES for bills). */
-export async function documentDues(repo: BusinessRepository, bid: string, partyId: string, account: 'RECEIVABLES' | 'PAYABLES', docs: OpenDoc[]) {
+export async function documentDues(repo: BusinessRepository, bid: string, partyId: string, account: 'RECEIVABLES' | 'PAYABLES', docs: OpenDoc[], division: Division | null = null) {
   const sign = account === 'RECEIVABLES' ? 1 : -1;
-  const rows = await repo.tagNets(bid, code(account), partyId);
+  const rows = await repo.tagNets(bid, code(account), partyId, division);
   const ids = new Set(docs.map((d) => d.id));
   const tagged = new Map<string, Paise>();
   let untagged = 0;

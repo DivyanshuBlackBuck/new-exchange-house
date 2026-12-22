@@ -33,7 +33,8 @@ export default function RootLayout() {
   return (
     <SafeAreaProvider>
       <PaperProvider theme={theme}>
-        <StatusBar style={theme.dark ? 'light' : 'dark'} />
+        {/* Every screen opens with the navy brand hero (dashboard style) → light status-bar icons. */}
+        <StatusBar style="light" />
         <Stack screenOptions={{ headerShown: false, animation: 'fade', contentStyle: { backgroundColor: theme.colors.background } }}>
           {/* A user can only ever reach the screens their current state allows. */}
           <Stack.Protected guard={phase === 'loading'}>

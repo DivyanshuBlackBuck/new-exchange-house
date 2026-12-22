@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { View } from 'react-native';
-import { Button, FAB, IconButton, Text } from 'react-native-paper';
+import { Button, IconButton, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Banner, Card, ChipTabs, DateField, KV, ListCard, ListRow, NoAccess, PickerDialog, QtyStepper, Screen, SelectField, StatusChip, money0, toInput, useFmt,
+  Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, KV, ListCard, ListRow, NoAccess, PickerDialog, QtyStepper, Screen, SelectField, StatusChip, money0, toInput, useFmt, Fab,
 } from '@/components/kit';
 import { EmptyState, ErrorBanner, Field, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
-import { useBiz, useOperationId } from '@/hooks/useBiz';
+import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
+import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository } from '@/repositories';
 import { type OrderData, type OrderStatus, ORDER_STATUSES } from '@/features/documents/types';
@@ -26,7 +27,7 @@ export function OrdersScreen() {
   const f = useFmt();
   const biz = useBiz();
   const [filter, setFilter] = useState<'open' | 'today' | 'delivered' | 'all'>('open');
-  const { data } = useLive(async () => (await getBusinessRepository()).listRecords(biz.bid, 'order'), [biz.bid]);
+  const { data } = useLive(async () => (await getBusinessRepository()).listRecords(biz.bid, 'order', { division: biz.division }), [biz.bid, biz.division]);
   if (!biz.can('manage_orders')) return <NoAccess />;
   const today = todayEpochDay();
   const rows = (data ?? []).filter((o) => {
@@ -37,7 +38,8 @@ export function OrdersScreen() {
     return true;
   }).sort((a, b) => ((a.data as OrderData).deliveryDay ?? 1e9) - ((b.data as OrderData).deliveryDay ?? 1e9));
   return (
-    <Screen title={t('orders_title')} fab={<FAB icon="plus" label={t('action_new_order')} style={{ position: 'absolute', right: space.lg, bottom: space.lg }} onPress={() => router.push('/order-edit')} />}>
+    <Screen title={t('orders_title')} fab={<Fab icon="plus" label={t('action_new_order')} onPress={() => router.push('/order-edit')} />}>
+      <DivisionBar />
       <ChipTabs value={filter} onChange={setFilter} options={[
         { value: 'open', label: t('filter_open') }, { value: 'today', label: t('filter_due_today') }, { value: 'delivered', label: t('ostatus_delivered') }, { value: 'all', label: t('filter_all') },
       ]} />
@@ -49,7 +51,8 @@ export function OrdersScreen() {
             <ListRow icon="truck-delivery-outline" title={`${d.number} · ${d.name}`}
               subtitle={`${t(`ostatus_${d.status}`)}${d.deliveryDay !== null ? ` · ${f.day(d.deliveryDay)}${d.deliverySlot ? ` ${d.deliverySlot}` : ''}` : ''}${d.saleId ? ` · ${t('label_invoiced')}` : ''}`}
               right={f.money(add(sumBy(d.items, (i) => mul(i.unitPaise, i.qty)), d.deliveryPaise))} tone={late ? 'negative' : undefined} rightSub={late ? t('label_late') : undefined}
-              onPress={() => router.push({ pathname: '/order-edit', params: { id: o.id } })} />
+              onPress={() => router.push({ pathname: '/order-edit', params: { id: o.id } })}
+              below={!biz.division ? <DivisionChip division={o.division ?? null} /> : undefined} />
           );
         }} />
     </Screen>
@@ -65,6 +68,7 @@ export function OrderEditScreen() {
   const et = useErrorText();
   const { id } = useLocalSearchParams<{ id?: string }>();
   const op = useOperationId();
+  const tx = useTxDivision();
   const [form, setForm] = useState<Form | null>(null);
   const [pickProduct, setPickProduct] = useState(false);
   const [pickCustomer, setPickCustomer] = useState(false);
@@ -74,7 +78,7 @@ export function OrderEditScreen() {
     const repo = await getBusinessRepository();
     const order = id ? await repo.getRecord<'order'>(id) : null;
     const [products, customers] = await Promise.all([repo.listRecords(biz.bid, 'product', { activeOnly: true }), repo.listRecords(biz.bid, 'party', { activeOnly: true, subKind: 'customer' })]);
-    const advance = order?.data.customerId ? await balances.customerAdvance(repo, biz.bid, order.data.customerId) : 0;
+    const advance = order?.data.customerId && order.division ? await balances.customerAdvance(repo, biz.bid, order.data.customerId, order.division) : 0;
     const number = order ? order.data.number : await repo.nextNumber('ORD', 'order');
     return { order, products, customers, advance, number };
   }, [id, biz.bid]);
@@ -95,7 +99,9 @@ export function OrderEditScreen() {
     if (saving || prices.some((p) => p === null) || money0(form.delivery) === null) return;
     setSaving(true);
     setErr(null);
-    const ctx = await biz.ctx();
+    const division = data.order?.division ?? tx.division;
+    if (!division) { setSaving(false); return; }
+    const ctx = await biz.ctx(division);
     const next = { ...d, deliveryPaise: money0(form.delivery)!, items: d.items.map((i, k) => ({ ...i, unitPaise: prices[k]! })), status: status ?? d.status };
     const r = id && status && status !== d.status ? await setOrderStatus(ctx, op.id, id, status) : await saveOrder(ctx, op.id, id ?? null, next);
     setSaving(false);
@@ -107,6 +113,8 @@ export function OrderEditScreen() {
   return (
     <Screen title={id ? `${t('order_title')} ${d.number}` : t('action_new_order')}
       footer={!locked ? <PrimaryButton onPress={() => save()} loading={saving}>{t('action_save')}</PrimaryButton> : undefined}>
+      {data.order ? <DivisionPicker value={data.order.division ?? null} onChange={() => undefined} allowed={tx.allowed} locked />
+        : <DivisionPicker {...tx.picker} locked={d.items.length > 0} />}
       <ErrorBanner message={et(err)} />
       {id ? (
         <Card>
@@ -143,7 +151,7 @@ export function OrderEditScreen() {
             {!locked ? <IconButton icon="close" size={16} onPress={() => { set({ items: d.items.filter((_, j) => j !== k) }); setForm((fm) => fm && { ...fm, prices: fm.prices.filter((_, j) => j !== k) }); }} accessibilityLabel={t('action_remove')} /> : null}
           </View>
         ))}
-        {!locked ? <Button icon="plus" onPress={() => setPickProduct(true)}>{t('action_add_item')}</Button> : null}
+        {!locked ? <Button icon="plus" disabled={!(data.order?.division ?? tx.division)} onPress={() => setPickProduct(true)}>{t('action_add_item')}</Button> : null}
       </Card>
       <Card title={t('label_delivery')}>
         <DateField label={t('field_delivery_date')} value={d.deliveryDay ?? todayEpochDay()} max={null} onChange={(v) => set({ deliveryDay: v })} />
@@ -154,7 +162,7 @@ export function OrderEditScreen() {
       <Field label={t('field_notes')} value={d.notes} onChangeText={(v) => set({ notes: v })} multiline editable={!locked} />
       {locked ? <Banner icon="lock-outline" text={t('order_locked')} /> : null}
       <PickerDialog visible={pickProduct} title={t('action_add_item')} onDismiss={() => setPickProduct(false)}
-        items={data.products.filter((p) => !d.items.some((i) => i.productId === p.id)).map((p) => ({ key: p.id, title: p.data.name, subtitle: p.data.sku, right: f.money(p.data.pricePaise) }))}
+        items={data.products.filter((p) => p.division === (data.order?.division ?? tx.division) && !d.items.some((i) => i.productId === p.id)).map((p) => ({ key: p.id, title: p.data.name, subtitle: p.data.sku, right: f.money(p.data.pricePaise) }))}
         onPick={(k) => {
           const p = data.products.find((x) => x.id === k)!;
           setForm({ ...form, data: { ...d, items: [...d.items, { productId: p.id, name: p.data.name, qty: 1, unitPaise: p.data.pricePaise }] }, prices: [...form.prices, toInput(p.data.pricePaise)] });

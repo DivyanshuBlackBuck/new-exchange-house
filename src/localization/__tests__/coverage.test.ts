@@ -11,7 +11,7 @@ import enModules from '../en.modules.json';
 import hi from '../hi.json';
 import hiModules from '../hi.modules.json';
 import { ACCOUNTS, ENTRY_TYPES, TENDER_METHODS } from '@/features/accounting/ledger';
-import { ADJUSTMENT_REASONS, CONDITIONS, DOC_TYPES, EXPENSE_CATEGORIES, ORDER_STATUSES, PARTY_KINDS } from '@/features/documents/types';
+import { ADJUSTMENT_REASONS, CONDITIONS, DOC_TYPES, EXPENSE_CATEGORIES, ITEM_STATUSES, ORDER_STATUSES, PARTY_KINDS, PARTY_ROLES, REPAIR_CATEGORIES } from '@/features/documents/types';
 import { REPORTS } from '@/features/reports/screens';
 import { ROLES } from '@/types/roles';
 
@@ -51,7 +51,12 @@ describe('translations', () => {
       ...REPORTS.flatMap((r) => [`report_${r.type}`, `report_${r.type}_sub`]),
       ...['in_stock', 'partly_sold', 'sold_unpaid', 'partly_paid', 'settled', 'returned', 'voided'].map((s) => `cstatus_${s}`),
       ...['insufficient_stock', 'exceeds_due', 'exceeds_total', 'customer_required', 'already_voided', 'has_returns', 'not_returnable', 'duplicate',
-        'too_many_items', 'future_date', 'same_account', 'already_sold', 'inactive', 'use_void', 'already_reversed'].map((r) => `error_${r}`),
+        'too_many_items', 'future_date', 'same_account', 'already_sold', 'inactive', 'use_void', 'already_reversed',
+        'wrong_division', 'unclassified', 'not_available', 'mismatch', 'duplicate_name'].map((r) => `error_${r}`),
+      ...['NEW', 'OLD', 'SHARED', 'all', 'both'].map((d) => `division_${d}`), ...PARTY_ROLES.map((r) => `prole_${r}`),
+      ...[...ITEM_STATUSES, 'sold'].map((s) => `istatus_${s}`), ...REPAIR_CATEGORIES.map((c) => `repair_${c}`),
+      'alloc_percent_error', 'alloc_fixed_error', 'greeting_morning', 'greeting_afternoon', 'greeting_evening', 'hero_net_profit', 'hero_sales',
+      'report_group_sales', 'report_group_buying', 'report_group_money', 'report_group_parties',
     ];
     expect(keys.filter((k) => !(k in EN) || !(k in HI))).toEqual([]);
   });

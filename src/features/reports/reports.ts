@@ -1,8 +1,9 @@
-import { ACCOUNTS, MONEY_ACCOUNTS, accountByCode, type AccountKey } from '@/features/accounting/ledger';
+import { ACCOUNTS, MONEY_ACCOUNTS, accountByCode, type AccountKey, type Division } from '@/features/accounting/ledger';
 import { type AccountNet, profitAndLoss, type ProfitAndLoss } from '@/features/accounting/calculator';
 import type { BusinessRepository } from '@/repositories/businessRepository';
-import type {
-  ConsignmentBody, DocItem, PurchaseBody, PurchaseReturnBody, SaleBody, SaleReturnBody, SecondHandBody,
+import {
+  type ConsignmentBody, type DocItem, type PurchaseBody, type PurchaseReturnBody, type RefurbishmentBody, type SaleBody, type SaleReturnBody,
+  type SecondHandBody, secondHandItems,
 } from '@/features/documents/types';
 import { type DateRange, type EpochDay, toParts } from '@/utils/dates';
 import { type Paise, add, mul, sub, sumBy } from '@/utils/money';
@@ -28,8 +29,8 @@ function group<T>(rows: { day: EpochDay; v: T }[], g: GroupBy, zero: () => T, ad
 
 export interface SalesRow { period: string; invoices: number; gross: Paise; discount: Paise; net: Paise; tax: Paise; delivery: Paise; returns: Paise; total: Paise }
 /** Sales by period: invoices (not voided) minus returns. */
-export async function salesReport(repo: BusinessRepository, bid: string, range: DateRange, g: GroupBy): Promise<{ rows: SalesRow[]; totals: SalesRow }> {
-  const docs = (await repo.listDocuments(bid, { types: ['sale', 'sale_return'], range })).filter((d) => !d.voided);
+export async function salesReport(repo: BusinessRepository, bid: string, range: DateRange, g: GroupBy, division: Division | null = null): Promise<{ rows: SalesRow[]; totals: SalesRow }> {
+  const docs = (await repo.listDocuments(bid, { types: ['sale', 'sale_return'], range, division })).filter((d) => !d.voided);
   const zero = (): SalesRow => ({ period: '', invoices: 0, gross: 0, discount: 0, net: 0, tax: 0, delivery: 0, returns: 0, total: 0 });
   const plus = (a: SalesRow, b: SalesRow): SalesRow => ({
     period: a.period, invoices: a.invoices + b.invoices, gross: add(a.gross, b.gross), discount: add(a.discount, b.discount), net: add(a.net, b.net),
@@ -49,8 +50,8 @@ export async function salesReport(repo: BusinessRepository, bid: string, range: 
 
 export interface PurchaseRow { period: string; bills: number; goods: Paise; extra: Paise; tax: Paise; returns: Paise; total: Paise; secondHand: Paise }
 /** Purchases (supplier bills + second-hand buys) by period, net of returns. */
-export async function purchaseReport(repo: BusinessRepository, bid: string, range: DateRange, g: GroupBy) {
-  const docs = (await repo.listDocuments(bid, { types: ['purchase', 'purchase_return', 'second_hand_purchase'], range })).filter((d) => !d.voided);
+export async function purchaseReport(repo: BusinessRepository, bid: string, range: DateRange, g: GroupBy, division: Division | null = null) {
+  const docs = (await repo.listDocuments(bid, { types: ['purchase', 'purchase_return', 'second_hand_purchase', 'refurbishment'], range, division })).filter((d) => !d.voided);
   const zero = (): PurchaseRow => ({ period: '', bills: 0, goods: 0, extra: 0, tax: 0, returns: 0, total: 0, secondHand: 0 });
   const plus = (a: PurchaseRow, b: PurchaseRow): PurchaseRow => ({
     period: a.period, bills: a.bills + b.bills, goods: add(a.goods, b.goods), extra: add(a.extra, b.extra), tax: add(a.tax, b.tax),
@@ -65,6 +66,10 @@ export async function purchaseReport(repo: BusinessRepository, bid: string, rang
       const b = d.body as SecondHandBody;
       return { day: d.date, v: { ...zero(), bills: 1, secondHand: b.totalCostPaise, total: b.totalCostPaise } };
     }
+    if (d.docType === 'refurbishment') {
+      const b = d.body as RefurbishmentBody;
+      return { day: d.date, v: { ...zero(), extra: b.totalPaise, total: b.totalPaise } };
+    }
     const b = d.body as PurchaseReturnBody;
     return { day: d.date, v: { ...zero(), returns: b.totalPaise, total: -b.totalPaise } };
   });
@@ -73,8 +78,9 @@ export async function purchaseReport(repo: BusinessRepository, bid: string, rang
 }
 
 /** Expenses by category for the range (reversals net out automatically). */
-export async function expenseReport(repo: BusinessRepository, bid: string, range: DateRange) {
-  const lines = await repo.lines(bid, { accounts: [ACCOUNTS.OPERATING_EXPENSES.code], range });
+/** Expenses by category. A division sees its own expenses plus its share of shared expenses. */
+export async function expenseReport(repo: BusinessRepository, bid: string, range: DateRange, division: Division | null = null) {
+  const lines = await repo.lines(bid, { accounts: [ACCOUNTS.OPERATING_EXPENSES.code], range, division });
   const m = new Map<string, Paise>();
   for (const l of lines) m.set(l.tag ?? 'misc', add(m.get(l.tag ?? 'misc') ?? 0, sub(l.debitPaise, l.creditPaise)));
   const rows = [...m.entries()].filter(([, v]) => v !== 0).map(([category, amount]) => ({ category, amount })).sort((a, b) => b.amount - a.amount);
@@ -101,8 +107,8 @@ export interface StockRow {
  * Stock on hand and its value at average cost. Consignment goods are listed with zero value: they
  * belong to their owners, not to the shop.
  */
-export async function stockReport(repo: BusinessRepository, bid: string, defaultLow: number): Promise<{ rows: StockRow[]; totalValue: Paise; totalQty: number; lowCount: number; retailValue: Paise }> {
-  const [products, stock] = await Promise.all([repo.listRecords(bid, 'product'), repo.stockMap(bid)]);
+export async function stockReport(repo: BusinessRepository, bid: string, defaultLow: number, division: Division | null = null): Promise<{ rows: StockRow[]; totalValue: Paise; totalQty: number; lowCount: number; retailValue: Paise }> {
+  const [products, stock] = await Promise.all([repo.listRecords(bid, 'product', { division }), repo.stockMap(bid)]);
   const rows: StockRow[] = products.map((p) => {
     const qty = stock.get(p.id) ?? 0;
     const owned = p.data.ownership !== 'consignment';
@@ -122,8 +128,8 @@ export async function stockReport(repo: BusinessRepository, bid: string, default
 
 export interface PartyDueRow { partyId: string; name: string; phone: string; kind: string; amount: Paise }
 /** Outstanding per party on a control account (customer dues, supplier dues, owner payables). */
-export async function partyDues(repo: BusinessRepository, bid: string, account: 'RECEIVABLES' | 'PAYABLES' | 'OWNER_PAYABLE' | 'CUSTOMER_ADVANCES'): Promise<{ rows: PartyDueRow[]; total: Paise }> {
-  const [m, parties] = await Promise.all([balances.allParties(repo, bid, account), repo.listRecords(bid, 'party')]);
+export async function partyDues(repo: BusinessRepository, bid: string, account: 'RECEIVABLES' | 'PAYABLES' | 'OWNER_PAYABLE' | 'CUSTOMER_ADVANCES', division: Division | null = null): Promise<{ rows: PartyDueRow[]; total: Paise }> {
+  const [m, parties] = await Promise.all([balances.allParties(repo, bid, account, division), repo.listRecords(bid, 'party')]);
   const byId = new Map(parties.map((p) => [p.id, p]));
   const rows = [...m.entries()].filter(([, v]) => v !== 0).map(([partyId, amount]) => {
     const p = byId.get(partyId);
@@ -134,11 +140,11 @@ export async function partyDues(repo: BusinessRepository, bid: string, account: 
 
 export interface ConsignmentDueRow { consignmentId: string; number: string; product: string; owner: string; ownerId: string; outstanding: Paise; commission: Paise }
 /** What the shop owes consignment owners, per consignment item. */
-export async function consignmentDues(repo: BusinessRepository, bid: string): Promise<{ rows: ConsignmentDueRow[]; total: Paise }> {
+export async function consignmentDues(repo: BusinessRepository, bid: string, division: Division | null = null): Promise<{ rows: ConsignmentDueRow[]; total: Paise }> {
   const [intakes, owner, comm] = await Promise.all([
-    repo.listDocuments(bid, { types: ['consignment_intake'] }),
-    repo.tagNets(bid, ACCOUNTS.OWNER_PAYABLE.code),
-    repo.tagNets(bid, ACCOUNTS.CONSIGNMENT_COMMISSION.code),
+    repo.listDocuments(bid, { types: ['consignment_intake'], division }),
+    repo.tagNets(bid, ACCOUNTS.OWNER_PAYABLE.code, null, division),
+    repo.tagNets(bid, ACCOUNTS.CONSIGNMENT_COMMISSION.code, null, division),
   ]);
   const out = new Map<string, Paise>(), com = new Map<string, Paise>();
   for (const r of owner) if (r.tag) out.set(r.tag, add(out.get(r.tag) ?? 0, -r.netPaise));
@@ -158,9 +164,9 @@ export interface CashFlowRow { type: string; inflow: Paise; outflow: Paise }
  * Money in and out of Cash / Bank / UPI by kind of transaction. Transfers between the shop's own
  * accounts are shown separately and cancel out in the net.
  */
-export async function cashFlow(repo: BusinessRepository, bid: string, range: DateRange, account: AccountKey | null = null) {
+export async function cashFlow(repo: BusinessRepository, bid: string, range: DateRange, account: AccountKey | null = null, division: Division | null = null) {
   const codes = (account ? [account] : MONEY_ACCOUNTS).map((a) => ACCOUNTS[a].code);
-  const lines = await repo.lines(bid, { accounts: codes, range });
+  const lines = await repo.lines(bid, { accounts: codes, range, division });
   const m = new Map<string, CashFlowRow>();
   for (const l of lines) {
     const r = m.get(l.entryType) ?? { type: l.entryType, inflow: 0, outflow: 0 };
@@ -173,29 +179,63 @@ export async function cashFlow(repo: BusinessRepository, bid: string, range: Dat
   return { rows, inflow, outflow, net: sub(inflow, outflow) };
 }
 
-export interface SecondHandRow { productId: string; name: string; boughtOn: EpochDay; cost: Paise; soldFor: Paise | null; profit: Paise | null }
-/** Direct second-hand items: cost vs. resale price (profit only once sold). */
+export interface SecondHandRow {
+  productId: string; name: string; boughtOn: EpochDay; seller: string;
+  purchase: Paise;
+  /** Costs capitalised later (repairs, polishing, material, transport…). */
+  refurbishment: Paise;
+  /** Total acquisition cost = purchase + all capitalised costs. */
+  cost: Paise;
+  expected: Paise;
+  soldFor: Paise | null;
+  /** Realised profit/loss (sold items only — never estimated). */
+  profit: Paise | null;
+  /** Estimated margin for unsold items (expected price − cost); never counted as profit. */
+  estimatedMargin: Paise | null;
+}
+/** Used (OLD division) items: acquisition cost vs. resale price, item by item. */
 export async function secondHandReport(repo: BusinessRepository, bid: string, range: DateRange | null) {
-  const [buys, sales] = await Promise.all([
+  const [buys, sales, repairs] = await Promise.all([
     repo.listDocuments(bid, { types: ['second_hand_purchase'], range }),
-    repo.listDocuments(bid, { types: ['sale'] }),
+    repo.listDocuments(bid, { types: ['sale', 'sale_return'], division: 'OLD' }),
+    repo.listDocuments(bid, { types: ['refurbishment'], division: 'OLD' }),
   ]);
   const sold = new Map<string, Paise>();
   for (const s of sales) {
     if (s.voided) continue;
-    for (const i of (s.body as SaleBody).items) sold.set(i.productId, add(sold.get(i.productId) ?? 0, i.netPaise));
+    const sign = s.docType === 'sale' ? 1 : -1;
+    for (const i of (s.body as { items: DocItem[] }).items) sold.set(i.productId, add(sold.get(i.productId) ?? 0, sign * i.netPaise));
   }
-  const rows: SecondHandRow[] = buys.filter((b) => !b.voided).map((b) => {
+  const refurb = new Map<string, Paise>();
+  for (const r of repairs) {
+    if (r.voided) continue;
+    const b = r.body as RefurbishmentBody;
+    refurb.set(b.productId, add(refurb.get(b.productId) ?? 0, b.totalPaise));
+  }
+  const rows: SecondHandRow[] = buys.filter((b) => !b.voided).flatMap((b) => {
     const body = b.body as SecondHandBody;
-    const soldFor = sold.get(body.productId) ?? null;
-    return { productId: body.productId, name: body.productName, boughtOn: b.date, cost: body.totalCostPaise, soldFor, profit: soldFor === null ? null : sub(soldFor, body.totalCostPaise) };
+    return secondHandItems(body).map((i) => {
+      const extra = refurb.get(i.productId) ?? 0;
+      const cost = add(i.totalCostPaise, extra);
+      const s = sold.get(i.productId);
+      const soldFor = s === undefined || s === 0 ? null : s;
+      return {
+        productId: i.productId, name: i.productName, boughtOn: b.date, seller: body.sellerName, purchase: i.purchasePaise, refurbishment: extra, cost,
+        expected: i.expectedPricePaise, soldFor, profit: soldFor === null ? null : sub(soldFor, cost),
+        estimatedMargin: soldFor === null ? sub(i.expectedPricePaise, cost) : null,
+      };
+    });
   });
-  return { rows, profit: sumBy(rows, (r) => r.profit ?? 0) };
+  return {
+    rows, profit: sumBy(rows, (r) => r.profit ?? 0),
+    unsoldValue: sumBy(rows.filter((r) => r.soldFor === null), (r) => r.cost),
+    estimatedMargin: sumBy(rows, (r) => r.estimatedMargin ?? 0),
+  };
 }
 
 /** Item-wise sales (best sellers). */
-export async function itemSales(repo: BusinessRepository, bid: string, range: DateRange) {
-  const docs = (await repo.listDocuments(bid, { types: ['sale', 'sale_return'], range })).filter((d) => !d.voided);
+export async function itemSales(repo: BusinessRepository, bid: string, range: DateRange, division: Division | null = null) {
+  const docs = (await repo.listDocuments(bid, { types: ['sale', 'sale_return'], range, division })).filter((d) => !d.voided);
   const m = new Map<string, { name: string; qty: number; amount: Paise }>();
   for (const d of docs) {
     const sign = d.docType === 'sale' ? 1 : -1;
@@ -210,8 +250,8 @@ export async function itemSales(repo: BusinessRepository, bid: string, range: Da
 }
 
 /** GST summary: output tax collected vs. input credit for the range. */
-export async function gstSummary(repo: BusinessRepository, bid: string, range: DateRange) {
-  const lines = await repo.lines(bid, { accounts: [ACCOUNTS.GST_OUTPUT.code, ACCOUNTS.GST_INPUT.code], range });
+export async function gstSummary(repo: BusinessRepository, bid: string, range: DateRange, division: Division | null = null) {
+  const lines = await repo.lines(bid, { accounts: [ACCOUNTS.GST_OUTPUT.code, ACCOUNTS.GST_INPUT.code], range, division });
   let output = 0, input = 0;
   for (const l of lines) {
     if (accountByCode(l.accountCode) === 'GST_OUTPUT') output = add(output, sub(l.creditPaise, l.debitPaise));

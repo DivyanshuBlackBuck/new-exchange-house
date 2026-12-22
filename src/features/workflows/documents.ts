@@ -1,10 +1,10 @@
 import { PostingRules } from '@/features/accounting/postingRules';
-import type { BusinessRecord, DocItem, DocType, VoidBody } from '@/features/documents/types';
+import { type BusinessRecord, type DocItem, type DocType, type RefurbishmentBody, type SecondHandBody, type VoidBody, secondHandItems } from '@/features/documents/types';
 import { movementsOf } from '@/features/inventory/stock';
 import { MAIN_BRANCH_ID } from '@/types/models';
 import { canCreateDoc, canEditRecord, canPostEntry } from '@/types/roles';
 import { nextRecord } from './catalog';
-import { type Ctx, Invalid, checkText, deny, metaOf, nowOf, run } from './context';
+import { type Ctx, Invalid, assertBothDivisions, assertDivision, checkText, deny, metaOf, nowOf, run } from './context';
 
 /** Quantity per product already returned against a document (voided returns excluded). */
 export async function returnedQtyOf(ctx: Ctx, refId: string, type: 'sale_return' | 'purchase_return'): Promise<Map<string, number>> {
@@ -28,6 +28,7 @@ export function voidDocument(ctx: Ctx, v: { opId: string; documentId: string; re
     if (!doc) throw new Invalid('document', 'required');
     if (doc.docType === 'void') throw new Invalid('document', 'invalid_format');
     if (doc.voided) throw new Invalid('document', 'already_voided');
+    const division = assertDivision(ctx, doc.division);
     const dependents = await ctx.repo.listDocuments(ctx.businessId, { refId: doc.id });
     if (dependents.some((d) => !d.voided && d.docType !== 'void')) throw new Invalid('document', 'has_returns');
 
@@ -39,7 +40,7 @@ export function voidDocument(ctx: Ctx, v: { opId: string; documentId: string; re
       if (!original) throw new Invalid('document', 'required');
       if (original.reversedBy) throw new Invalid('document', 'already_reversed');
       reversalId = `${v.opId}-je`;
-      entries.push(PostingRules.reversal(metaOf(ctx, reversalId, ctx.today, doc.id, `Cancelled ${doc.number ?? doc.docType}: ${v.reason.trim()}`), original));
+      entries.push(PostingRules.reversal(metaOf(ctx, reversalId, ctx.today, doc.id, `Cancelled ${doc.number ?? doc.docType}: ${v.reason.trim()}`, division), original));
     }
     // Removing stock that was added (purchase, intake…) needs that stock to still be there.
     const need = new Map<string, number>();
@@ -47,11 +48,19 @@ export function voidDocument(ctx: Ctx, v: { opId: string; documentId: string; re
 
     const records: BusinessRecord[] = [];
     // Items created by the voided document are retired (history stays).
-    const createdProduct = doc.docType === 'second_hand_purchase' ? (doc.body as { productId: string }).productId
-      : doc.docType === 'consignment_intake' ? (doc.body as { productId: string }).productId : null;
-    if (createdProduct && canEditRecord(ctx.role, 'product')) {
-      const p = await ctx.repo.getRecord<'product'>(createdProduct);
-      if (p) records.push(nextRecord(ctx, 'product', p.id, p.data, false, p));
+    const createdProducts = doc.docType === 'second_hand_purchase' ? secondHandItems(doc.body as SecondHandBody).map((i) => i.productId)
+      : doc.docType === 'consignment_intake' ? [(doc.body as { productId: string }).productId] : [];
+    if (canEditRecord(ctx.role, 'product')) {
+      for (const id of createdProducts) {
+        const p = await ctx.repo.getRecord<'product'>(id);
+        if (p) records.push(nextRecord(ctx, 'product', p.id, p.data, false, p));
+      }
+    }
+    if (doc.docType === 'refurbishment') {
+      // Cancelling a repair takes its cost back off the item.
+      const b = doc.body as RefurbishmentBody;
+      const p = await ctx.repo.getRecord<'product'>(b.productId);
+      if (p) records.push(nextRecord(ctx, 'product', p.id, { ...p.data, costPaise: Math.max(0, p.data.costPaise - b.totalPaise) }, p.active, p));
     }
     if (doc.docType === 'sale' && doc.refId) {
       const o = await ctx.repo.getRecord<'order'>(doc.refId);
@@ -61,7 +70,7 @@ export function voidDocument(ctx: Ctx, v: { opId: string; documentId: string; re
     await ctx.repo.commit({
       opId: v.opId, businessId: ctx.businessId, userId: ctx.uid, action: `${doc.docType}.void`, entries, records,
       documents: [{
-        id: v.opId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'void', date: ctx.today, number: doc.number,
+        id: v.opId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'void', date: ctx.today, number: doc.number,
         partyId: doc.partyId, journalEntryId: reversalId, refId: doc.id, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
       }],
       stockChecks: [...need].map(([productId, required]) => ({ productId, required })),
@@ -83,11 +92,12 @@ export function reverseEntry(ctx: Ctx, r: { opId: string; entryId: string; reaso
     if (!e || e.businessId !== ctx.businessId) throw new Invalid('entry', 'required');
     if (e.type === 'reversal') throw new Invalid('entry', 'invalid_format');
     if (e.reversedBy) throw new Invalid('entry', 'already_reversed');
+    if (e.division === 'SHARED') assertBothDivisions(ctx); else assertDivision(ctx, e.division);
     if (e.sourceId) {
       const d = await ctx.repo.getDocument(e.sourceId);
       if (d && d.journalEntryId === e.id) throw new Invalid('entry', 'use_void');
     }
-    const rev = PostingRules.reversal(metaOf(ctx, r.opId, ctx.today, e.sourceId ?? null, `Reversal: ${r.reason.trim()}`), e);
+    const rev = PostingRules.reversal(metaOf(ctx, r.opId, ctx.today, e.sourceId ?? null, `Reversal: ${r.reason.trim()}`, e.division), e);
     await ctx.repo.commit({
       opId: r.opId, businessId: ctx.businessId, userId: ctx.uid, action: `${e.type}.reverse`, entries: [rev],
       audit: { recordType: 'journal_entries', recordId: e.id, after: { reversedBy: r.opId, amount: e.amount }, reason: r.reason.trim() },

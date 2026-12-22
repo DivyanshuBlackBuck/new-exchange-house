@@ -42,7 +42,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     package: 'com.newexchangehouse',
     versionCode: 3,
     adaptiveIcon: {
-      backgroundColor: '#8B5E3C',
+      backgroundColor: '#173B70',
       foregroundImage: './assets/android-icon-foreground.png',
       backgroundImage: './assets/android-icon-background.png',
       monochromeImage: './assets/android-icon-monochrome.png',
@@ -58,7 +58,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     'expo-sharing',
     'expo-document-picker',
     // Local reminders only (no push server). Small icon tinted with the brand colour.
-    ['expo-notifications', { color: '#8B5E3C' }],
+    ['expo-notifications', { color: '#173B70' }],
     [
       'expo-image-picker',
       {
@@ -71,10 +71,10 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     [
       'expo-splash-screen',
       {
-        backgroundColor: '#F6F1E7',
+        backgroundColor: '#F6F8FC',
         image: './assets/splash-icon.png',
         imageWidth: 160,
-        dark: { backgroundColor: '#1A1A1A', image: './assets/splash-icon.png' },
+        dark: { backgroundColor: '#091525', image: './assets/splash-icon.png' },
       },
     ],
   ],

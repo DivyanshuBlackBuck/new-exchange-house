@@ -4,9 +4,10 @@
 import { writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 
-const WALNUT = [0x8b, 0x5e, 0x3c, 255];
-const GOLD = [0xd4, 0xaf, 0x37, 255];
-const IVORY = [0xf6, 0xf1, 0xe7, 255];
+// Brand palette (src/theme/colors.ts): primary navy, accent teal, white.
+const WALNUT = [0x17, 0x3b, 0x70, 255];
+const GOLD = [0x27, 0xb8, 0xb0, 255];
+const IVORY = [0xff, 0xff, 0xff, 255];
 const WHITE = [255, 255, 255, 255];
 
 // Armchair in a 108×108 adaptive-icon viewport (same as the Phase-1 vector drawable).

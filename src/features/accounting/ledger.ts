@@ -29,6 +29,11 @@ export const ACCOUNTS = {
   CUSTOMER_ADVANCES: { code: '2300', type: 'liability' },
   CAPITAL: { code: '3000', type: 'equity' },
   DRAWINGS: { code: '3100', type: 'equity' },
+  /**
+   * Inter-division account: keeps EACH division's books balanced when money is pooled (e.g. a
+   * shared expense paid once from the shop's cash). It always nets to zero in the combined books.
+   */
+  INTER_DIVISION: { code: '3500', type: 'equity' },
   OPENING_BALANCE_EQUITY: { code: '3900', type: 'equity' },
   SALES_REVENUE: { code: '4000', type: 'income' },
   CONSIGNMENT_COMMISSION: { code: '4100', type: 'income' },
@@ -50,6 +55,17 @@ export const isDebitNormal = (key: AccountKey) => ACCOUNTS[key].type === 'asset'
  * reports can still tell them apart). "Credit" is not a method: it is the unpaid remainder,
  * booked to Receivables / Payables.
  */
+/**
+ * New Exchange House is ONE business with TWO independent divisions. Every journal line belongs to
+ * exactly one division; SHARED holds pooled business money and owner equity (opening balances,
+ * capital, drawings, transfers, payment of shared expenses). Codes are persisted — never rename.
+ */
+export type Division = 'NEW' | 'OLD';
+export type DivisionScope = Division | 'SHARED';
+export const DIVISIONS: Division[] = ['NEW', 'OLD'];
+export const isDivision = (v: unknown): v is Division => v === 'NEW' || v === 'OLD';
+export const isDivisionScope = (v: unknown): v is DivisionScope => v === 'NEW' || v === 'OLD' || v === 'SHARED';
+
 export type PaymentMethod = 'cash' | 'upi' | 'bank' | 'card';
 /** The three money accounts (opening balances, transfers, cash/bank books). */
 export const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'bank', 'upi'];
@@ -63,7 +79,7 @@ export const MONEY_ACCOUNTS: AccountKey[] = ['CASH', 'BANK', 'UPI'];
 export const ENTRY_TYPES = [
   'opening_balance', 'capital', 'drawings', 'purchase', 'purchase_return', 'supplier_payment', 'second_hand_purchase',
   'sale', 'sale_return', 'customer_receipt', 'refund', 'consignment_payout', 'expense', 'transfer', 'stock_adjustment',
-  'reversal',
+  'reversal', 'refurbishment',
 ] as const;
 export type EntryType = (typeof ENTRY_TYPES)[number];
 export const isEntryType = (v: string): v is EntryType => (ENTRY_TYPES as readonly string[]).includes(v);
@@ -76,12 +92,16 @@ export interface JournalLine {
   partyId?: string | null;
   /** Dimension, e.g. expense category code (never translated text). */
   tag?: string | null;
+  /** Division of this line; defaults to the entry's division. */
+  division?: DivisionScope;
 }
 
 export interface JournalEntry {
   id: string;
   businessId: string;
   branchId: string;
+  /** Division the transaction belongs to (SHARED for pooled money and shared expenses). */
+  division: DivisionScope;
   type: EntryType;
   date: EpochDay;
   /** Headline document amount (invoice total, purchase total…). */
@@ -97,6 +117,7 @@ export interface JournalEntry {
 export const totalDebit = (e: Pick<JournalEntry, 'lines'>) => sumBy(e.lines, (l) => l.debit);
 export const totalCredit = (e: Pick<JournalEntry, 'lines'>) => sumBy(e.lines, (l) => l.credit);
 export const lineNet = (l: JournalLine): Paise => l.debit - l.credit;
+export const lineDivision = (e: Pick<JournalEntry, 'division'>, l: JournalLine): DivisionScope => l.division ?? e.division;
 
 export class UnbalancedEntryError extends Error {}
 export const MAX_LINES = 200;
@@ -111,6 +132,15 @@ export function validateEntry(e: JournalEntry): void {
     if (l.debit > 0 === l.credit > 0) throw new UnbalancedEntryError(`Line ${i} must have exactly one of debit or credit`);
   });
   if (totalDebit(e) !== totalCredit(e)) throw new UnbalancedEntryError(`Debits ${totalDebit(e)} != credits ${totalCredit(e)}`);
+  if (!isDivisionScope(e.division)) throw new UnbalancedEntryError('Entry needs a division');
+  // Each division's own books must balance too (so division trial balances always balance).
+  const per = new Map<DivisionScope, number>();
+  for (const l of e.lines) {
+    const d = l.division ?? e.division;
+    if (!isDivisionScope(d)) throw new UnbalancedEntryError('Line has an invalid division');
+    per.set(d, (per.get(d) ?? 0) + l.debit - l.credit);
+  }
+  for (const [d, net] of per) if (net !== 0) throw new UnbalancedEntryError(`Division ${d} does not balance`);
   if (!Number.isSafeInteger(e.amount) || e.amount < 0) throw new UnbalancedEntryError('Amount must be non-negative whole paise');
   if (e.type === 'reversal' && !e.reversesEntryId) throw new UnbalancedEntryError('A reversal must reference the entry it reverses');
 }

@@ -1,5 +1,6 @@
-import { type JournalEntry, accountByCode, ACCOUNTS, totalCredit, totalDebit } from '@/features/accounting/ledger';
+import { type JournalEntry, accountByCode, ACCOUNTS, isDivisionScope, totalCredit, totalDebit } from '@/features/accounting/ledger';
 import { type BusinessDocument, type BusinessRecord, MAX_DOC_ITEMS, isDocType, isRecordKind } from '@/features/documents/types';
+import { isDivision } from '@/features/accounting/ledger';
 
 /**
  * Wire formats stored in the outbox (JSON) and in Firestore. Field names are validated by
@@ -10,9 +11,10 @@ export const SCHEMA_VERSION = 1;
 export const JOURNAL_ENTRIES = 'journal_entries';
 export const AUDIT_LOGS = 'audit_logs';
 
-export interface JournalLineDto { a: string; d: number; c: number; p: string | null; t: string | null }
+/** `v` = division of the line (NEW / OLD / SHARED); null only for entries made before divisions existed. */
+export interface JournalLineDto { a: string; d: number; c: number; p: string | null; t: string | null; v?: string | null }
 export interface JournalEntryDto {
-  id: string; businessId: string; branchId: string; type: string; epochDay: number; amountPaise: number;
+  id: string; businessId: string; branchId: string; divisionId: string | null; type: string; epochDay: number; amountPaise: number;
   sourceId: string | null; narration: string; reversesEntryId: string | null; createdBy: string; createdAtMillis: number;
   totalDebitPaise: number; totalCreditPaise: number; lines: JournalLineDto[];
 }
@@ -23,10 +25,10 @@ export interface AuditLogDto {
 
 export function entryToDto(e: JournalEntry): JournalEntryDto {
   return {
-    id: e.id, businessId: e.businessId, branchId: e.branchId, type: e.type, epochDay: e.date, amountPaise: e.amount,
+    id: e.id, businessId: e.businessId, branchId: e.branchId, divisionId: e.division, type: e.type, epochDay: e.date, amountPaise: e.amount,
     sourceId: e.sourceId ?? null, narration: e.narration, reversesEntryId: e.reversesEntryId ?? null, createdBy: e.createdBy,
     createdAtMillis: e.createdAtMillis, totalDebitPaise: totalDebit(e), totalCreditPaise: totalCredit(e),
-    lines: e.lines.map((l) => ({ a: ACCOUNTS[l.account].code, d: l.debit, c: l.credit, p: l.partyId ?? null, t: l.tag ?? null })),
+    lines: e.lines.map((l) => ({ a: ACCOUNTS[l.account].code, d: l.debit, c: l.credit, p: l.partyId ?? null, t: l.tag ?? null, v: l.division ?? e.division })),
   };
 }
 
@@ -39,13 +41,16 @@ export function dtoFromFirestore(id: string, d: Record<string, any>): JournalEnt
   const lines: JournalLineDto[] = [];
   for (const l of d.lines) {
     if (typeof l?.a !== 'string' || !isInt(l.d) || !isInt(l.c)) return null;
-    lines.push({ a: l.a, d: l.d, c: l.c, p: str(l.p), t: str(l.t) });
+    const v = str(l.v);
+    if (v !== null && !isDivisionScope(v)) return null;
+    lines.push({ a: l.a, d: l.d, c: l.c, p: str(l.p), t: str(l.t), v });
   }
   const required = [d.businessId, d.branchId, d.type, d.createdBy];
   if (required.some((v) => typeof v !== 'string')) return null;
   if (![d.epochDay, d.amountPaise, d.createdAtMillis, d.totalDebitPaise, d.totalCreditPaise].every(isInt)) return null;
   return {
-    id, businessId: d.businessId, branchId: d.branchId, type: d.type, epochDay: d.epochDay, amountPaise: d.amountPaise,
+    id, businessId: d.businessId, branchId: d.branchId, divisionId: isDivisionScope(d.divisionId) ? d.divisionId : null, type: d.type,
+    epochDay: d.epochDay, amountPaise: d.amountPaise,
     sourceId: str(d.sourceId), narration: str(d.narration) ?? '', reversesEntryId: str(d.reversesEntryId), createdBy: d.createdBy,
     createdAtMillis: d.createdAtMillis, totalDebitPaise: d.totalDebitPaise, totalCreditPaise: d.totalCreditPaise, lines,
   };
@@ -60,7 +65,14 @@ export function isBalanced(dto: JournalEntryDto): boolean {
     if (!accountByCode(l.a)) return false;
     d += l.d; c += l.c;
   }
-  return d === c && d === dto.totalDebitPaise;
+  if (d !== c || d !== dto.totalDebitPaise) return false;
+  // Every division's part must balance too (lines without a division belong to the entry's).
+  const per = new Map<string, number>();
+  for (const l of dto.lines) {
+    const v = l.v ?? dto.divisionId ?? '-';
+    per.set(v, (per.get(v) ?? 0) + l.d - l.c);
+  }
+  return [...per.values()].every((n) => n === 0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -70,7 +82,7 @@ export const DOCUMENTS = 'documents';
 export const RECORDS = 'records';
 
 export interface DocumentDto {
-  id: string; businessId: string; branchId: string; docType: string; epochDay: number; number: string | null;
+  id: string; businessId: string; branchId: string; divisionId: string | null; docType: string; epochDay: number; number: string | null;
   partyId: string | null; journalEntryId: string | null; refId: string | null; body: Record<string, unknown>;
   createdBy: string; createdAtMillis: number;
 }
@@ -81,7 +93,7 @@ export interface RecordDto {
 
 export function documentToDto(d: BusinessDocument): DocumentDto {
   return {
-    id: d.id, businessId: d.businessId, branchId: d.branchId, docType: d.docType, epochDay: d.date, number: d.number,
+    id: d.id, businessId: d.businessId, branchId: d.branchId, divisionId: d.division, docType: d.docType, epochDay: d.date, number: d.number,
     partyId: d.partyId, journalEntryId: d.journalEntryId, refId: d.refId, body: d.body as unknown as Record<string, unknown>,
     createdBy: d.createdBy, createdAtMillis: d.createdAtMillis,
   };
@@ -89,7 +101,8 @@ export function documentToDto(d: BusinessDocument): DocumentDto {
 export function dtoToDocument(dto: DocumentDto): BusinessDocument | null {
   if (!isDocType(dto.docType)) return null;
   return {
-    id: dto.id, businessId: dto.businessId, branchId: dto.branchId, docType: dto.docType, date: dto.epochDay, number: dto.number,
+    id: dto.id, businessId: dto.businessId, branchId: dto.branchId, division: isDivision(dto.divisionId) ? dto.divisionId : null, docType: dto.docType,
+    date: dto.epochDay, number: dto.number,
     partyId: dto.partyId, journalEntryId: dto.journalEntryId, refId: dto.refId, body: dto.body as never, createdBy: dto.createdBy,
     createdAtMillis: dto.createdAtMillis,
   };
@@ -117,7 +130,8 @@ export function documentFromFirestore(id: string, d: Record<string, any>): Docum
   if (![d.businessId, d.branchId, d.docType, d.createdBy].every((v) => typeof v === 'string')) return null;
   if (!isDocType(d.docType) || !isInt(d.epochDay) || !isInt(d.createdAtMillis) || !isObj(d.body)) return null;
   const dto: DocumentDto = {
-    id, businessId: d.businessId, branchId: d.branchId, docType: d.docType, epochDay: d.epochDay, number: str(d.number),
+    id, businessId: d.businessId, branchId: d.branchId, divisionId: isDivision(d.divisionId) ? d.divisionId : null, docType: d.docType,
+    epochDay: d.epochDay, number: str(d.number),
     partyId: str(d.partyId), journalEntryId: str(d.journalEntryId), refId: str(d.refId), body: plain(d.body) as Record<string, unknown>,
     createdBy: d.createdBy, createdAtMillis: d.createdAtMillis,
   };
@@ -146,7 +160,11 @@ export function auditFromFirestore(id: string, d: Record<string, any>): AuditLog
 export function isValidDocumentDto(dto: DocumentDto): boolean {
   if (!isDocType(dto.docType)) return false;
   const items = (dto.body as { items?: unknown }).items;
-  if (items !== undefined) {
+  if (dto.docType === 'second_hand_purchase' && items !== undefined) {
+    // Used items: each a unique stock item with its own cost (no quantity field).
+    if (!Array.isArray(items) || !items.length || items.length > MAX_DOC_ITEMS) return false;
+    for (const i of items) if (!isObj(i) || typeof i.productId !== 'string' || !isInt(i.totalCostPaise) || (i.totalCostPaise as number) < 0) return false;
+  } else if (items !== undefined) {
     if (!Array.isArray(items) || items.length > MAX_DOC_ITEMS) return false;
     for (const i of items) {
       if (!isObj(i) || typeof i.productId !== 'string' || !isInt(i.qty) || (i.qty as number) <= 0) return false;

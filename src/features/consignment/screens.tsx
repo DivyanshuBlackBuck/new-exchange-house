@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { View } from 'react-native';
-import { Appbar, Button, Dialog, FAB, Portal, Text } from 'react-native-paper';
+import { Button, Dialog, Portal, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Banner, Card, ChipTabs, DateField, KV, ListCard, ListRow, NoAccess, PickerDialog, QtyStepper, Screen, SelectField, StatusChip, money0, useFmt, useSnack,
+  Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, KV, ListCard, ListRow, NoAccess, PickerDialog, QtyStepper, Screen, SelectField, StatusChip, money0, useFmt, useSnack, Fab, HeaderButton,
 } from '@/components/kit';
 import { EmptyState, ErrorBanner, Field, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
-import { useBiz, useOperationId } from '@/hooks/useBiz';
+import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
+import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository } from '@/repositories';
 import { CONDITIONS, type Condition } from '@/features/documents/types';
@@ -29,17 +30,18 @@ export function ConsignmentsScreen() {
   const [filter, setFilter] = useState<'open' | 'payable' | 'all'>('open');
   const { data } = useLive(async () => {
     const ctx = await biz.ctx();
-    const docs = await ctx.repo.listDocuments(biz.bid, { types: ['consignment_intake'] });
+    const docs = await ctx.repo.listDocuments(biz.bid, { types: ['consignment_intake'], division: biz.division });
     return Promise.all(docs.map((d) => consignmentSummary(ctx, d.id)));
-  }, [biz.bid]);
+  }, [biz.bid, biz.division]);
   if (!biz.can('manage_consignment') && !biz.can('view_financial_summary')) return <NoAccess />;
   const fin = biz.can('view_financial_summary');
   const rows = (data ?? []).filter((s): s is NonNullable<typeof s> => !!s).filter((s) =>
     filter === 'all' ? true : filter === 'payable' ? s.outstanding > 0 : !['settled', 'returned', 'voided'].includes(s.status));
   return (
     <Screen title={t('consignments_title')}
-      fab={biz.can('manage_consignment') ? <FAB icon="plus" label={t('action_accept_consignment')} style={{ position: 'absolute', right: space.lg, bottom: space.lg }} onPress={() => router.push('/consignment-new')} /> : null}>
+      fab={biz.can('manage_consignment') ? <Fab icon="plus" label={t('action_accept_consignment')} onPress={() => router.push('/consignment-new')} /> : null}>
       <Banner icon="information-outline" text={t('consignment_explainer')} />
+      <DivisionBar />
       <ChipTabs value={filter} onChange={setFilter} options={[
         { value: 'open', label: t('filter_open') }, ...(fin ? [{ value: 'payable' as const, label: t('filter_owner_payable') }] : []), { value: 'all', label: t('filter_all') },
       ]} />
@@ -50,7 +52,8 @@ export function ConsignmentsScreen() {
               subtitle={`${(s.doc.body as { ownerName: string }).ownerName} · ${t(`cstatus_${s.status}`)}`}
               right={fin && s.outstanding ? f.money(s.outstanding) : undefined} rightSub={fin && s.outstanding ? t('label_owner_due') : undefined}
               tone={s.outstanding > 0 ? 'warning' : undefined} strike={s.status === 'voided'}
-              onPress={() => router.push({ pathname: '/consignment/[id]', params: { id: s.doc.id } })} />
+              onPress={() => router.push({ pathname: '/consignment/[id]', params: { id: s.doc.id } })}
+              below={!biz.division ? <DivisionChip division={s.doc.division} /> : undefined} />
           )} />
       )}
     </Screen>
@@ -63,6 +66,7 @@ export function ConsignmentNewScreen() {
   const biz = useBiz();
   const et = useErrorText();
   const op = useOperationId();
+  const tx = useTxDivision();
   const [ownerId, setOwnerId] = useState<string | null>(null);
   const [owner, setOwner] = useState({ name: '', phone: '', address: '' });
   const [name, setName] = useState('');
@@ -80,13 +84,13 @@ export function ConsignmentNewScreen() {
   if (!biz.can('manage_consignment')) return <NoAccess />;
   const oa = money0(ownerAmount), pr = money0(price);
   const existing = data?.find((o) => o.id === ownerId);
-  const ok = name.trim() && (existing || owner.name.trim()) && oa !== null && oa > 0 && pr !== null;
+  const ok = !!tx.division && name.trim() && (existing || owner.name.trim()) && oa !== null && oa > 0 && pr !== null;
   const save = async () => {
     if (!ok || saving) return;
     setSaving(true);
     setErr(null);
     const repo = await getBusinessRepository();
-    const r = await createConsignment(await biz.ctx(), {
+    const r = await createConsignment(await biz.ctx(tx.division), {
       opId: op.id, date, number: await repo.nextNumber('CN', 'consignment'), ownerId: existing?.id ?? null, newOwner: existing ? null : owner,
       product: { name, categoryId: null, condition, description, taxBps: 0 }, qty, ownerAmountPerUnitPaise: oa!, expectedPricePaise: pr!, terms,
     });
@@ -96,6 +100,7 @@ export function ConsignmentNewScreen() {
   return (
     <Screen title={t('action_accept_consignment')} footer={<PrimaryButton onPress={save} loading={saving} disabled={!ok}>{t('action_save')}</PrimaryButton>}>
       <Banner icon="information-outline" text={t('consignment_new_note')} />
+      <DivisionPicker {...tx.picker} />
       <ErrorBanner message={et(err)} />
       <Card title={t('party_owner')}>
         <SelectField label={t('select_existing_owner')} value={existing?.data.name ?? t('label_new_owner')} onPress={() => setPick(true)} />
@@ -163,8 +168,8 @@ export function ConsignmentDetailScreen() {
   return (
     <Screen title={b.productName} subtitle={`${s.doc.number ?? ''} · ${b.ownerName}`}
       actions={<>
-        <Appbar.Action icon="printer-outline" onPress={async () => printHtml(await html())} accessibilityLabel={t('action_print')} />
-        <Appbar.Action icon="share-variant-outline" onPress={async () => sharePdf(`Consignment-${s.doc.number}`, await html())} accessibilityLabel={t('action_share_pdf')} />
+        <HeaderButton icon="printer-outline" onPress={async () => printHtml(await html())} label={t('action_print')} />
+        <HeaderButton icon="share-variant-outline" onPress={async () => sharePdf(`Consignment-${s.doc.number}`, await html())} label={t('action_share_pdf')} />
       </>}>
       <ErrorBanner message={et(err)} />
       <Card>

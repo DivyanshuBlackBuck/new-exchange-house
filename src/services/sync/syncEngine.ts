@@ -6,12 +6,15 @@ import {
 } from '@/firebase/dtos';
 import { createBusinessRepository } from '@/repositories/businessRepository';
 import { can, READABLE_ENTRY_TYPES, type Role } from '@/types/roles';
+import type { Division } from '@/features/accounting/ledger';
+import { classifyUnassigned } from '@/features/divisions/classify';
 import { dbEvents } from '@/database/db';
 
 export interface RemoteCursor { seconds: number; nanos: number; documentId: string }
 export interface PulledPage { entries: JournalEntryDto[]; last: RemoteCursor | null; rawCount: number }
 export interface PulledDocs { docs: { id: string; data: Record<string, any> }[]; last: RemoteCursor | null; rawCount: number }
-export interface JournalFilter { createdBy?: string | null; types?: string[] | null }
+/** `divisions`: only entries of these divisions (staff restricted to one division). */
+export interface JournalFilter { createdBy?: string | null; types?: string[] | null; divisions?: string[] | null }
 export type PullCollection = typeof DOCUMENTS | typeof RECORDS | typeof AUDIT_LOGS;
 
 /** Abstraction over Firestore so the engine is unit-testable with a fake. */
@@ -21,8 +24,11 @@ export interface RemoteSyncDataSource {
   /** Writes a record unless the server copy is newer (last-writer-wins). */
   upsertRecord(businessId: string, documentId: string, data: Record<string, unknown>): Promise<'written' | 'stale'>;
   pullJournal(businessId: string, after: RemoteCursor | null, filter: JournalFilter, limit: number): Promise<PulledPage>;
-  pullCollection(businessId: string, collection: PullCollection, after: RemoteCursor | null, limit: number): Promise<PulledDocs>;
+  /** `division`: only documents of that division (staff restricted to one division). */
+  pullCollection(businessId: string, collection: PullCollection, after: RemoteCursor | null, limit: number, division?: string | null): Promise<PulledDocs>;
   memberRole(businessId: string, uid: string): Promise<Role | null>;
+  /** Divisions the member works in (both for the owner and unrestricted staff). */
+  memberDivisions(businessId: string, uid: string): Promise<Division[]>;
 }
 
 /** Errors that will not fix themselves by retrying (rules rejected the data, bad payload…). */
@@ -54,15 +60,21 @@ const describe = (e: unknown) => {
 export function createSyncEngine(db: SqlDb, remote: RemoteSyncDataSource, now: () => number = Date.now) {
   const repo = createBusinessRepository(db, () => undefined, now);
 
-  async function push(businessId: string): Promise<string | null> {
+  /** Who made a queued change (the rules only accept uploads by their author). */
+  const authorOf = (data: Record<string, unknown>) => String(data.createdBy ?? data.userId ?? data.updatedBy ?? '');
+
+  async function push(businessId: string, uid: string | null = null): Promise<string | null> {
     const attempted = new Set<string>();
     for (;;) {
-      const batch = (await syncDao.nextBatch(db, businessId, PUSH_BATCH)).filter((o) => !attempted.has(o.id));
+      // Skipped items stay queued, so ask for enough rows to always reach new ones.
+      const batch = (await syncDao.nextBatch(db, businessId, PUSH_BATCH + attempted.size)).filter((o) => !attempted.has(o.id));
       if (!batch.length) return null;
       for (const op of batch) {
         attempted.add(op.id);
         try {
           const data = JSON.parse(op.payloadJson) as Record<string, unknown>;
+          // Another person's change (shared phone): keep it queued until they sign in again.
+          if (uid && authorOf(data) && authorOf(data) !== uid) continue;
           if (op.collection === RECORDS) {
             await remote.upsertRecord(op.businessId, op.documentId, data);
             // Written or stale: either way the server now holds the winner; pull brings it down.
@@ -104,10 +116,11 @@ export function createSyncEngine(db: SqlDb, remote: RemoteSyncDataSource, now: (
     }
   }
 
-  async function pullOther(businessId: string, collection: PullCollection) {
-    let cursor = await cursorOf(businessId, collection);
+  async function pullOther(businessId: string, collection: PullCollection, division: Division | null = null) {
+    const key = division ? `${collection}@${division}` : collection;
+    let cursor = await cursorOf(businessId, key);
     for (let page = 0; page < MAX_PAGES; page++) {
-      const p = await remote.pullCollection(businessId, collection, cursor, PULL_PAGE);
+      const p = await remote.pullCollection(businessId, collection, cursor, PULL_PAGE, division);
       for (const { id, data } of p.docs) {
         if (collection === DOCUMENTS) {
           const dto = documentFromFirestore(id, data);
@@ -122,7 +135,7 @@ export function createSyncEngine(db: SqlDb, remote: RemoteSyncDataSource, now: (
       }
       if (!p.last) return;
       cursor = p.last;
-      await syncDao.saveCursor(db, businessId, collection, p.last);
+      await syncDao.saveCursor(db, businessId, key, p.last);
       if (p.rawCount < PULL_PAGE) return;
     }
   }
@@ -130,24 +143,30 @@ export function createSyncEngine(db: SqlDb, remote: RemoteSyncDataSource, now: (
   async function pull(businessId: string, uid: string): Promise<void> {
     const role = await remote.memberRole(businessId, uid);
     if (!role) return;
+    const divisions = await remote.memberDivisions(businessId, uid);
+    // Staff limited to one division only ever download that division (the rules enforce the same).
+    const only: Division | null = divisions.length === 1 ? divisions[0] : null;
     // Master data first, so documents and entries that reference products/parties find them.
     await pullOther(businessId, RECORDS);
-    await pullOther(businessId, DOCUMENTS);
+    await pullOther(businessId, DOCUMENTS, only);
     if (can(role, 'view_financial_summary')) {
-      await pullJournalWith(businessId, JOURNAL_ENTRIES, {});
+      if (only) await pullJournalWith(businessId, `${JOURNAL_ENTRIES}%${only}`, { divisions: [only, 'SHARED'] });
+      else await pullJournalWith(businessId, JOURNAL_ENTRIES, {});
       await pullOther(businessId, AUDIT_LOGS);
     } else {
       await pullJournalWith(businessId, `${JOURNAL_ENTRIES}#${uid}`, { createdBy: uid });
       const types = READABLE_ENTRY_TYPES[role];
-      if (types?.length) await pullJournalWith(businessId, `${JOURNAL_ENTRIES}@${role}`, { types });
+      if (types?.length) await pullJournalWith(businessId, `${JOURNAL_ENTRIES}@${role}${only ? `%${only}` : ''}`, { types, divisions: only ? [only] : null });
     }
+    // Older cloud data without a division: classify what is certain (the rest is flagged).
+    await db.transaction((tx) => classifyUnassigned(tx));
   }
 
   return {
     push,
     pull,
     async run(businessId: string, uid: string): Promise<SyncOutcome> {
-      const pushProblem = await push(businessId);
+      const pushProblem = await push(businessId, uid);
       let pullProblem: string | null = null;
       try {
         await pull(businessId, uid);

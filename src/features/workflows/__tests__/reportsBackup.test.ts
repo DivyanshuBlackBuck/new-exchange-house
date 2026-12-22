@@ -37,9 +37,10 @@ async function busyMonth() {
   const sale1 = must(await createSale({ ...ctx, today: old }, { opId: t.opId(), number: 'S1', date: old, customerId: cust, lines: [line(chair, 3, 2_000, 1800)], invoiceDiscountPaise: 0, deliveryPaise: 0, payments: cash(1_000) }));
   must(await createSale(ctx, { opId: t.opId(), number: 'S2', date: TODAY, customerId: null, lines: [line(chair, 2, 2_000)], invoiceDiscountPaise: 0, deliveryPaise: rs(100), payments: [{ method: 'upi', amount: rs(4_100) }] }));
   must(await createSaleReturn(ctx, { opId: t.opId(), saleId: sale1.id, date: TODAY, lines: [{ productId: chair, qty: 1 }], refunds: [], reason: '' }));
-  const sh = must(await createSecondHandPurchase(ctx, { opId: t.opId(), date: TODAY, number: 'SH1', sellerId: null, newSeller: { name: 'Gopal', phone: '', address: '' }, sellerIdRef: '',
-    product: { name: 'Old bed', categoryId: null, condition: 'fair', description: '', pricePaise: rs(4_000), taxBps: 0 }, purchasePaise: rs(2_500), repairPaise: rs(500), transportPaise: 0, loadingPaise: 0, otherPaise: 0, payments: cash(3_000) }));
-  must(await createSale(ctx, { opId: t.opId(), number: 'S3', date: TODAY, customerId: null, lines: [line(sh.productId, 1, 4_000)], invoiceDiscountPaise: 0, deliveryPaise: 0, payments: cash(4_000) }));
+  const sh = must(await createSecondHandPurchase(t.old, { opId: t.opId(), date: TODAY, number: 'SH1', sellerId: null, newSeller: { name: 'Gopal', phone: '', address: '' }, sellerIdRef: '',
+    items: [{ name: 'Old bed', categoryId: null, condition: 'fair', description: '', pricePaise: rs(4_000), taxBps: 0, purchasePaise: rs(2_500), repairPaise: rs(500), transportPaise: 0, loadingPaise: 0, otherPaise: 0 }],
+    payments: cash(3_000) }));
+  must(await createSale(t.old, { opId: t.opId(), number: 'S3', date: TODAY, customerId: null, lines: [line(sh.productId, 1, 4_000)], invoiceDiscountPaise: 0, deliveryPaise: 0, payments: cash(4_000) }));
   const con = must(await createConsignment(ctx, { opId: t.opId(), date: TODAY, number: 'C1', ownerId: null, newOwner: { name: 'Ravi', phone: '', address: '' },
     product: { name: 'Antique chair', categoryId: null, condition: 'good', description: '', taxBps: 0 }, qty: 1, ownerAmountPerUnitPaise: rs(1_000), expectedPricePaise: rs(1_500), terms: '' }));
   must(await createSale(ctx, { opId: t.opId(), number: 'S4', date: TODAY, customerId: null, lines: [line(con.productId, 1, 1_500)], invoiceDiscountPaise: 0, deliveryPaise: 0, payments: cash(1_500) }));

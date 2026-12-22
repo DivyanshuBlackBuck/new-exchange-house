@@ -1,56 +1,65 @@
-import React, { useState } from 'react';
-import { Button, SegmentedButtons, Text } from 'react-native-paper';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, Button, Text } from 'react-native-paper';
 import { useTranslation } from 'react-i18next';
 import { BrandedForm } from '@/components/BrandedForm';
-import { ErrorBanner, Field, InfoCard, PrimaryButton, useErrorText, useValidationText } from '@/components/ui';
-import { useSubmit } from '@/hooks/useSubmit';
+import { ErrorBanner, InfoCard, PrimaryButton, useErrorText } from '@/components/ui';
 import { useSession } from '@/stores/sessionStore';
 import { signOut } from '@/features/settings/actions';
 import { space, useAppTheme } from '@/theme/theme';
-import { createBusiness, joinBusiness } from './actions';
-import { AppError, fail } from '@/types/models';
+import type { AppError } from '@/types/models';
+import { businessService, type HomeBusiness } from '@/firebase/businessService';
+import { toAppError } from '@/firebase/errors';
 
+type HomeState = 'loading' | 'offline' | 'error' | 'not_setup' | HomeBusiness;
+
+/**
+ * A signed-in account that is not yet a member of New Exchange House (right after signup, or an
+ * older account). It joins automatically as "sales" — no code, no approval — and the session
+ * listener then opens the app. Only a real failure (offline, not provisioned) is shown, with Retry.
+ */
 export function BusinessSetupScreen() {
   const { t } = useTranslation();
   const theme = useAppTheme();
-  const vt = useValidationText();
   const et = useErrorText();
-  const user = useSession((s) => s.session?.user);
-  const s = useSubmit<string>();
-  const [tab, setTab] = useState<'create' | 'join'>('create');
-  const [f, setF] = useState({ name: '', phone: '', email: '', address: '', gstin: '' });
-  const [code, setCode] = useState('');
-  const set = (k: keyof typeof f) => (v: string) => { setF((p) => ({ ...p, [k]: k === 'gstin' ? v.toUpperCase() : v })); s.clear(); };
-  // On success the session listener moves the app to the dashboard automatically.
-  const create = () => s.run(() => (user ? createBusiness(user, f) : Promise.resolve(fail(new AppError('not_signed_in')))));
-  const join = () => s.run(() => (user ? joinBusiness(user, code) : Promise.resolve(fail(new AppError('not_signed_in')))));
+  const session = useSession((st) => st.session);
+  const user = session?.user;
+  const profileName = session?.profile?.displayName;
+  const [home, setHome] = useState<HomeState>('loading');
+  const [err, setErr] = useState<AppError | null>(null);
+  const started = useRef(false);
+  const join = useCallback(async () => {
+    if (!user) return;
+    setErr(null);
+    setHome('loading');
+    try {
+      const h = await businessService.homeBusiness();
+      if (!h) { setHome('not_setup'); return; }
+      setHome(h);
+      const r = await businessService.joinHomeBusiness(user, h.businessId, profileName || user.displayName || '');
+      if (!r.ok) setErr(r.error);
+    } catch (e) {
+      setHome(toAppError(e).code === 'network' ? 'offline' : 'error');
+    }
+  }, [user, profileName]);
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    const id = setTimeout(join, 0);
+    return () => clearTimeout(id);
+  }, [join]);
+  const failed = typeof home === 'string' && home !== 'loading';
   return (
-    <BrandedForm title={t('setup_title')} subtitle={t('setup_subtitle')}>
-      <SegmentedButtons
-        value={tab}
-        onValueChange={(v) => { setTab(v as 'create' | 'join'); s.clear(); }}
-        buttons={[{ value: 'create', label: t('setup_tab_create'), icon: 'store-plus-outline' }, { value: 'join', label: t('setup_tab_join'), icon: 'key-outline' }]}
-        style={{ marginBottom: space.md }}
-      />
-      <ErrorBanner message={et(s.bannerError)} />
-      {tab === 'create' ? (
-        <>
-          <Field label={t('field_business_name')} value={f.name} onChangeText={set('name')} icon="store-outline" errorText={vt(s.fieldError('name'))} />
-          <Field label={t('field_phone')} value={f.phone} onChangeText={set('phone')} icon="phone-outline" keyboardType="phone-pad" errorText={vt(s.fieldError('phone'))} helper={t('optional')} />
-          <Field label={t('field_email')} value={f.email} onChangeText={set('email')} icon="email-outline" keyboardType="email-address" autoCapitalize="none" errorText={vt(s.fieldError('email'))} helper={t('optional')} />
-          <Field label={t('field_address')} value={f.address} onChangeText={set('address')} icon="map-marker-outline" multiline errorText={vt(s.fieldError('address'))} helper={t('optional')} />
-          <Field label={t('field_gstin')} value={f.gstin} onChangeText={set('gstin')} icon="receipt" autoCapitalize="characters" errorText={vt(s.fieldError('gstin'))} helper={t('optional')} />
-          <PrimaryButton onPress={create} loading={s.busy}>{t('action_create_business')}</PrimaryButton>
-        </>
-      ) : (
-        <>
-          <InfoCard title={t('setup_tab_join')} body={t('join_help')} icon="key-outline" />
-          <Field label={t('field_invite_code')} value={code} style={{ marginTop: space.md }} icon="key-outline" autoCapitalize="characters" maxLength={10}
-            onChangeText={(v) => { setCode(v.toUpperCase().replace(/[^A-Z0-9]/g, '')); s.clear(); }} errorText={vt(s.fieldError('code'))} onSubmitEditing={join} />
-          <PrimaryButton onPress={join} loading={s.busy}>{t('action_join_business')}</PrimaryButton>
-        </>
-      )}
-      <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: space.md }}>{t('setup_online_note')}</Text>
+    <BrandedForm title={t('setup_joining_title')} subtitle={t('setup_joining_body')}>
+      <ErrorBanner message={et(err)} />
+      {failed ? (
+        <InfoCard
+          title={t(home === 'offline' ? 'setup_offline_title' : home === 'not_setup' ? 'setup_not_ready_title' : 'setup_error_title')}
+          body={t(home === 'offline' ? 'setup_online_note' : home === 'not_setup' ? 'setup_not_ready_body' : 'setup_error_body')}
+          icon={home === 'offline' ? 'wifi-off' : 'store-alert-outline'} />
+      ) : null}
+      {failed || err ? <PrimaryButton icon="refresh" onPress={join} style={{ marginTop: space.md }}>{t('action_retry')}</PrimaryButton>
+        : <ActivityIndicator style={{ marginVertical: space.lg }} />}
+      {user ? <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: space.md }}>{t('signed_in_as', { arg1: user.email })}</Text> : null}
       <Button onPress={() => signOut(user?.uid)} style={{ marginTop: space.sm }}>{t('action_sign_out')}</Button>
     </BrandedForm>
   );

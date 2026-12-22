@@ -1,6 +1,6 @@
 # Development progress
 
-_Last updated: 2026-12-07 · app version 1.0.0 (versionCode 3)_
+_Last updated: 2026-12-23 · app version 1.0.0 (versionCode 3) + New/Old furniture divisions + premium UI redesign_
 
 **Technology: React Native + TypeScript (Expo SDK 58), Android.** The first Phase-1 build was native Kotlin; it is
 archived in `legacy/kotlin-android/` for reference only and is not built or shipped.
@@ -12,8 +12,132 @@ archived in `legacy/kotlin-android/` for reference only and is not built or ship
 | Live test against your Firebase project | ⏳ **You need to deploy the new rules first** (see *What you need to do*) |
 | Crashlytics / App Check | ⏳ Not active (needs React Native Firebase; see FIREBASE_SETUP.md §6) |
 
+## New and Old furniture divisions (2026-12-22)
+
+One business, **New Exchange House**, with two independent divisions: **New furniture (NEW)** and **Old furniture (OLD)**.
+
+- **Division switcher** (Combined / New / Old) on the dashboard and on every list, book and report. It is remembered
+  per user. Staff who work in only one division see only that division.
+- **Every transaction names its division.** In the Combined view, forms ask for one before they will save.
+  A sale's division comes from its items, and one bill cannot mix the divisions. Products and orders keep their
+  division for life. **There is no stock transfer between divisions**, and both the app and firestore.rules
+  enforce this.
+- **Pooled money is SHARED:** capital, drawings, transfers, opening balances, and the payment of shared bills.
+  Shared expenses (rent, electricity) are recorded once and split 50/50, by percentage, or by fixed amounts.
+  Each division's books stay balanced through the account *Inter-division (3500)*, which nets to zero in Combined.
+- **Divisions have their own books:** P&L, trial balance, balance sheet, cash/bank/UPI books, daybook, receivables,
+  payables and all reports. The Combined figures equal New + Old, with nothing counted twice.
+- **Shared party directory with several roles per party** (customer, dealer, seller, buyer, repair vendor,
+  transporter, owner). Balances are kept per division, and a payment in one division never settles the other's.
+- **Old furniture workflow:**
+  - One purchase from an individual can contain several items.
+  - Repairs and refurbishment (carpentry, polish, upholstery…) are added to that item's cost, so they are never
+    counted as an expense.
+  - Item status: Purchased → Under repair → Ready → Reserved → Sold.
+  - The used-items report shows realised profit per item. Estimated margin on unsold items is shown separately
+    and never counted as profit.
+- **Staff division access** is set on each member by the owner (new sign-ups start with both). It is enforced in the app and
+  in firestore.rules (reads are filtered by division as well as writes).
+- **Data recorded before divisions:**
+  - The SQLite v3 migration first makes a backup copy of the database (Documents/db-backups).
+  - It then classifies only what is certain: second-hand items go to OLD, new items to NEW, documents whose items
+    all belong to one division follow that division, and capital/opening balances go to SHARED.
+  - Everything else is flagged. The owner decides those under **More → Classify old records**; each decision is
+    permanent and logged. Nothing is deleted and nothing is guessed.
+- **Redesign:**
+  - The owner's colour palette in light and dark themes, with design tokens in `src/theme/`.
+  - Animated splash, dashboard hero with counting-up figures, New vs Old comparison, sliding tab bar, press
+    feedback with haptics, skeleton loaders, and the bottom-sheet and feedback-popup components.
+  - New app icon colours. The launcher icon and splash need a native rebuild to change.
+
+Verification on 2026-12-22:
+- 106 Jest tests pass (16 of them cover divisions), and 45 Firestore-rules tests pass in the emulator.
+- tsc, lint and the i18n check are clean (944 strings in English and Hindi).
+
+## Premium UI/UX redesign (2026-12-23)
+
+One design system drives every screen. It uses the owner's palette in light and dark (not inverted), with tokens in
+`src/theme/`: colour, type scale, spacing, radius, three elevation levels, motion, and chart colours.
+
+- **Shared components** (`src/components/`):
+  - **Layout and navigation:**
+    - `Screen`: large title that collapses into a compact bar, round header buttons, pull-to-refresh that runs a
+      real sync, and a sticky footer.
+    - `AppTabBar`: floating bar with a sliding indicator and a raised centre Sell button.
+  - **Surfaces and rows:** `Card` (soft shadow, no border), `ListRow` (tinted icon tile or initials `Avatar`),
+    `GroupedItem`, `SummaryStrip`, `ActionBar`, `TimelineRow`.
+  - **Controls and status:** `ChipTabs` (pills), `SearchField`, `Fab`, `StatusChip`, `Banner`.
+  - **Feedback states:** `EmptyState` (floating layered illustration), skeleton loaders with a shimmer, and the
+    `SuccessMark` checkmark.
+  - **Charts** (`charts.tsx`, using react-native-svg and Reanimated only):
+    - an area chart whose lines draw in;
+    - a bar chart whose bars grow in;
+    - a donut chart that sweeps in;
+    - sparklines, meters and split meters.
+  - **Motion** (`motion.tsx`): spring press with a haptic tick, staggered list and section entrances, count-up
+    numbers, a float effect, expand/collapse, a pulsing dot, bottom sheet, and the feedback popup.
+- **Dashboard:**
+  - A brand hero with greeting, avatar, live sync status, an alerts badge, the division switcher, the period's
+    headline figure and a sparkline.
+  - A KPI panel with different weights per figure.
+  - Business notifications and quick actions.
+  - A revenue vs expenses trend (area chart) and sales vs purchases for the last 6 months (bar chart).
+  - New vs Old comparison, an inventory overview (donut plus low-stock meters), a money panel (cash/bank/UPI shares,
+    receivables and payables), and recent activity.
+  - Every figure comes from the ledger or stock of the selected view.
+- **Screens with their own layouts:**
+  - Sign-in and signup: brand hero and a rising card.
+  - Stock: summary strip and product cards with stock meters.
+  - Product: hero with stock status, action bar and a stock-history timeline.
+  - POS: quick-add in-stock items, a cart card, a sticky total and an animated success screen.
+  - Parties: avatars and a summary strip.
+  - Party: balance hero, credit-limit meter, per-division balances and an account statement with a running balance.
+  - Reports: grouped list; each report shows highlights, a matching chart and a styled table.
+  - Accounting: money books with a split meter.
+  - Expenses: donut by category.
+  - Purchases and sales lists: summaries and grouped rows.
+  - Documents: receipt-style header.
+  - Alerts: by severity.
+  - More: module hub.
+  - Settings: grouped rows, theme previews, inline editors and live sync status.
+  - Team: avatars and role/division chips.
+- **Dashboard as the reference (2026-12-23):**
+  - Every screen now opens with the dashboard's navy gradient hero: same depth circles, translucent round buttons
+    and bold white title.
+  - The division switcher sits inside the hero, as on the dashboard.
+  - A solid navy bar with a small title appears on scroll.
+  - Panels use the dashboard's 22 px radius and 800-weight titles. Section titles are bold sentence case. Summary
+    strips follow the dashboard's KPI style.
+  - The dashboard itself is unchanged.
+- **Navigation fix:** Settings and Team moved from hidden tabs into the main stack. This expo-router version
+  redirected hidden tabs to the first tab, so they could not be opened.
+- **Unchanged:** business logic, data, Firebase and SQLite. Tests: 108 Jest; tsc, lint and i18n (1008 strings) clean.
+
+## Simpler sign-in (2026-12-22)
+
+- **No access codes anywhere.** The 10-character invite code, the join screen and invite sharing are removed. Old
+  invite documents stay in Firestore untouched, but the rules block them.
+- **Signup:** full name, email, password (6+ characters, no other rules), confirm password, mobile number. The new
+  account **joins automatically as Sales** (the most limited role) in both divisions and the app opens. There is
+  no approval step and never an automatic Owner.
+- **The owner** can change anyone's role or divisions, or deactivate them, in Team. A deactivated account cannot
+  rejoin by itself.
+- **Login:** full name *or* email, plus password, with show/hide password, Forgot password and a loading state.
+  - A name is matched exactly to its account's email through `login_names` (see DATABASE_SCHEMA.md).
+  - An unknown name gets the same message as a wrong password.
+  - A name shared by two accounts asks for the email instead.
+  - The owner chose this free (Spark) design: someone who knows a person's exact full name can learn that
+    person's login email, but never the password.
+- **Sessions persist** until sign-out ("Remember me" was removed).
+- **Existing accounts** get their name entry the next time they sign in with email.
+  `scripts/provision-owner.mjs` also creates the owner's entry.
+
 ## What you need to do
 
+0. **Deploy the updated rules and indexes again (divisions).** Every entry, document and product now carries
+   `divisionId`/`division`. Until the new `firestore.rules` and `firestore.indexes.json` are deployed, uploads
+   from this version are **refused** by the live rules. They stay queued on the phone and are retried, so
+   nothing is lost.
 1. **Deploy the updated Firestore rules and indexes** (free). v1.0.0 adds the `documents` and `records`
    collections and a new index. Until the new rules are deployed, sales, products and other records will be
    saved on the phone but uploads will be **refused by Firestore**. They are kept and retried with **Sync now**,

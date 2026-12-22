@@ -17,7 +17,6 @@ export function toAppError(e: unknown): AppError {
     'firestore/permission-denied': 'permission_denied',
     unavailable: 'network',
     'deadline-exceeded': 'network',
-    'not-found': 'invite_invalid',
   };
   return new AppError(map[code] ?? 'unknown');
 }

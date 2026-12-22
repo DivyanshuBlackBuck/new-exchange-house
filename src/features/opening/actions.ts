@@ -21,7 +21,8 @@ export async function postOpeningBalances(
   let entry;
   try {
     entry = PostingRules.openingBalances(
-      { id: operationId, businessId: session.business.id, branchId: MAIN_BRANCH_ID, date, createdBy: session.user.uid, createdAtMillis: now, narration: 'Opening balance' },
+      // Opening cash/bank/UPI is the shop's pooled money (SHARED), not one division's.
+      { id: operationId, businessId: session.business.id, branchId: MAIN_BRANCH_ID, division: 'SHARED', date, createdBy: session.user.uid, createdAtMillis: now, narration: 'Opening balance' },
       balances,
     );
   } catch (e) {

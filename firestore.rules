@@ -23,7 +23,9 @@ service cloud.firestore {
     function uid() { return request.auth.uid; }
     function businessPath(bid) { return /databases/$(database)/documents/businesses/$(bid); }
     function memberPath(bid, u) { return /databases/$(database)/documents/businesses/$(bid)/members/$(u); }
-    function invitePath(code) { return /databases/$(database)/documents/invites/$(code); }
+    // The one business this app runs (written only by the administrator provisioning script).
+    function homeBusinessId() { return get(/databases/$(database)/documents/app/business).data.businessId; }
+    // The ONE business this app runs (New Exchange House). Written once, never changed.
 
     function isMember(bid) {
       return signedIn()
@@ -34,6 +36,24 @@ service cloud.firestore {
     function hasRole(bid, roles) { return isMember(bid) && myRole(bid) in roles; }
     function isOwner(bid) { return hasRole(bid, ['owner']); }
     function financeRoles() { return ['owner', 'manager', 'accountant']; }
+
+    // ---------- divisions: NEW and OLD furniture (one business, two independent divisions) ----------
+    // A member's divisions (missing = both: the owner and staff from before divisions existed).
+    function myDivisions(bid) {
+      return myRole(bid) == 'owner' ? ['NEW', 'OLD'] : get(memberPath(bid, uid())).data.get('divisions', ['NEW', 'OLD']);
+    }
+    function hasBothDivisions(bid) { return 'NEW' in myDivisions(bid) && 'OLD' in myDivisions(bid); }
+    // May write in this division? SHARED (pooled money, shared expenses) needs both divisions.
+    function canWriteDivision(bid, d) {
+      return (d in ['NEW', 'OLD'] && d in myDivisions(bid)) || (d == 'SHARED' && hasBothDivisions(bid));
+    }
+    // May read a record of this division? Records from before divisions (no field) only with both.
+    function canReadDivision(bid, d) {
+      return hasBothDivisions(bid) || (d in ['NEW', 'OLD'] && d in myDivisions(bid));
+    }
+    function validDivisions(v) {
+      return v is list && v.size() >= 1 && v.size() <= 2 && v.hasOnly(['NEW', 'OLD']);
+    }
     function staffRoles() { return ['manager', 'sales', 'inventory', 'accountant']; }
 
     function optString(v, max) { return v == null || (v is string && v.size() <= max); }
@@ -44,7 +64,7 @@ service cloud.firestore {
           ? financeRoles()
         : type in ['sale', 'sale_return', 'customer_receipt', 'refund']
           ? ['owner', 'manager', 'accountant', 'sales']
-        : type in ['purchase', 'purchase_return', 'supplier_payment', 'second_hand_purchase']
+        : type in ['purchase', 'purchase_return', 'supplier_payment', 'second_hand_purchase', 'refurbishment']
           ? ['owner', 'manager', 'accountant', 'inventory']
         : type == 'stock_adjustment'
           ? ['owner', 'manager', 'inventory']
@@ -55,7 +75,7 @@ service cloud.firestore {
     function documentRoles(docType) {
       return docType in ['sale', 'sale_return']
           ? ['owner', 'manager', 'accountant', 'sales']
-        : docType in ['purchase', 'purchase_return', 'second_hand_purchase', 'consignment_intake', 'consignment_return']
+        : docType in ['purchase', 'purchase_return', 'second_hand_purchase', 'consignment_intake', 'consignment_return', 'refurbishment']
           ? ['owner', 'manager', 'accountant', 'inventory']
         : docType == 'stock_adjustment'
           ? ['owner', 'manager', 'inventory']
@@ -74,6 +94,8 @@ service cloud.firestore {
           ? ['owner', 'manager', 'sales', 'inventory']
         : kind == 'expense_category'
           ? financeRoles()
+        : kind == 'division_assignment'
+          ? ['owner']
         : [];
     }
 
@@ -82,7 +104,7 @@ service cloud.firestore {
       return role == 'sales'
           ? ['sale', 'sale_return', 'customer_receipt', 'refund', 'reversal']
         : role == 'inventory'
-          ? ['purchase', 'purchase_return', 'supplier_payment', 'second_hand_purchase', 'stock_adjustment', 'reversal']
+          ? ['purchase', 'purchase_return', 'supplier_payment', 'second_hand_purchase', 'refurbishment', 'stock_adjustment', 'reversal']
         : [];
     }
 
@@ -91,8 +113,9 @@ service cloud.firestore {
       allow get: if signedIn() && uid() == userId;
       allow create, update: if signedIn() && uid() == userId
         && request.resource.data.uid == userId
-        && request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'activeBusinessId', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'phone', 'activeBusinessId', 'createdAt'])
         && optString(request.resource.data.get('displayName', null), 80)
+        && optString(request.resource.data.get('phone', null), 20)
         // A user may only point at a business they are (or are becoming, in the same batch) a member of.
         && (request.resource.data.get('activeBusinessId', null) == null
             || existsAfter(memberPath(request.resource.data.activeBusinessId, userId)));
@@ -109,51 +132,46 @@ service cloud.firestore {
       }
     }
 
-    // ---------- invites (top level, looked up by secret code) ----------
+    // ---------- single-business configuration ----------
+    // app/business = { businessId, name, createdBy, createdAt }. Any signed-in user may read it (it only
+    // says WHICH business staff join; the business data itself stays protected by membership). It is
+    // created once — together with the business by its founder, or by the owner of an existing
+    // business — and can never be updated or deleted, so no second business can take over.
+    // app/business = { businessId, name, createdBy, createdAt } names the ONE business this app runs.
+    // It is written only by the administrator provisioning script (scripts/provision-owner.mjs, which
+    // runs with project-owner credentials outside the app). Any signed-in user may read it: it only
+    // says WHICH business staff join; the business data itself stays protected by membership.
+    match /app/{docId} {
+      allow get: if signedIn() && docId == 'business';
+      allow list, create, update, delete: if false;
+    }
+
+    // ---------- invites: retired ----------
+    // Access codes are no longer used: new accounts ask for access and the owner approves them.
+    // Old invite documents are kept untouched but can no longer be read, created or redeemed.
     match /invites/{code} {
-      // Any signed-in user may look up a code they were given; codes are 10 random chars and expire.
-      allow get: if signedIn();
-      // Listing is only for the business's owner/manager (the query must filter on businessId).
-      allow list: if signedIn() && hasRole(resource.data.businessId, ['owner', 'manager']);
+      allow read, write: if false;
+    }
 
-      allow create: if signedIn()
-        && request.resource.data.code == code
-        && code.size() == 10
-        && hasRole(request.resource.data.businessId, ['owner', 'manager'])
-        && request.resource.data.role in staffRoles()
-        // Managers cannot create other managers.
-        && (myRole(request.resource.data.businessId) == 'owner' || request.resource.data.role != 'manager')
-        && request.resource.data.status == 'pending'
-        && request.resource.data.createdBy == uid()
-        && request.resource.data.usedBy == null
-        && request.resource.data.expiresAt is timestamp
-        && request.resource.data.expiresAt > request.time
-        && request.resource.data.expiresAt < request.time + duration.value(8, 'd')
-        && request.resource.data.businessName is string
-        && request.resource.data.keys().hasOnly(['code', 'businessId', 'businessName', 'role', 'createdBy', 'createdAt', 'expiresAt', 'status', 'usedBy']);
-
-      allow update: if signedIn() && (
-        // Redeem: only together with creating the redeemer's own membership (same transaction).
-        (
-          resource.data.status == 'pending'
-          && resource.data.expiresAt > request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'usedBy', 'usedAt'])
-          && request.resource.data.status == 'used'
-          && request.resource.data.usedBy == uid()
-          && request.resource.data.usedAt == request.time
-          && !exists(memberPath(resource.data.businessId, uid()))
-          && existsAfter(memberPath(resource.data.businessId, uid()))
-        )
-        ||
-        // Revoke: owner/manager of that business.
-        (
-          resource.data.status == 'pending'
-          && hasRole(resource.data.businessId, ['owner', 'manager'])
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
-          && request.resource.data.status == 'revoked'
-        )
-      );
-      allow delete: if false;
+    // ---------- login by full name ----------
+    // login_names/{sha256(normalised name)}/accounts/{uid} = { uid, email, name }.
+    // An account may only register its OWN name (from its ID token, normalised exactly like the app:
+    // trim → collapse whitespace → lower case) and its own sign-in email. Anyone who types an exact full
+    // name may look it up (needed before signing in), at most 2 results to detect duplicate names; the
+    // entries can never be browsed (no collection-group rule, no listing without the exact name key).
+    match /login_names/{key}/accounts/{accountId} {
+      function tokenName() { return request.auth.token.name.trim().replace('[\\t\\n\\f\\r ]+', ' ').lower(); }
+      allow list: if request.query.limit <= 2;
+      allow get: if signedIn() && uid() == accountId;
+      allow create, update: if signedIn() && uid() == accountId
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'name', 'updatedAt'])
+        && request.resource.data.uid == accountId
+        && request.auth.token.email is string
+        && request.resource.data.email == request.auth.token.email
+        && request.auth.token.name is string
+        && request.resource.data.name == tokenName()
+        && key == hashing.sha256(request.resource.data.name).toHexString().lower();
+      allow delete: if signedIn() && uid() == accountId;
     }
 
     // ---------- businesses ----------
@@ -174,13 +192,9 @@ service cloud.firestore {
       allow get: if isMember(bid);
       allow list: if false;
 
-      // Created in one batch with the founder's owner membership.
-      allow create: if signedIn()
-        && request.resource.data.id == bid
-        && request.resource.data.ownerUid == uid()
-        && request.resource.data.currency == 'INR'
-        && getAfter(memberPath(bid, uid())).data.role == 'owner'
-        && validBusiness(request.resource.data);
+      // The business is provisioned by the administrator script, never from the app. Signing up
+      // never creates a business or grants the owner role.
+      allow create: if false;
 
       allow update: if isOwner(bid)
         && request.resource.data.diff(resource.data).affectedKeys()
@@ -194,32 +208,21 @@ service cloud.firestore {
         allow get: if signedIn() && (uid() == memberId || isMember(bid));
         allow list: if isMember(bid);
 
+        // Normal signup: a signed-in account joins New Exchange House by itself, ALWAYS as "sales"
+        // (the most limited role) in both divisions — never owner, never any other role. Only the owner
+        // can change the role or deactivate it afterwards. A deactivated member cannot re-join (the
+        // document already exists, so this is never a "create").
         allow create: if signedIn()
           && memberId == uid()
+          && bid == homeBusinessId()
           && request.resource.data.uid == memberId
           && request.resource.data.businessId == bid
+          && request.resource.data.role == 'sales'
           && request.resource.data.active == true
-          && request.resource.data.keys().hasOnly(['uid', 'businessId', 'role', 'displayName', 'email', 'active', 'inviteCode', 'joinedAt'])
-          && (
-            // Founder: business is being created in the same batch with this user as owner.
-            (
-              request.resource.data.role == 'owner'
-              && request.resource.data.inviteCode == null
-              && !exists(businessPath(bid))
-              && getAfter(businessPath(bid)).data.ownerUid == uid()
-            )
-            ||
-            // Staff: redeeming a valid invite for exactly this business and role, in the same transaction.
-            (
-              request.resource.data.role in staffRoles()
-              && request.resource.data.inviteCode is string
-              && get(invitePath(request.resource.data.inviteCode)).data.status == 'pending'
-              && get(invitePath(request.resource.data.inviteCode)).data.expiresAt > request.time
-              && getAfter(invitePath(request.resource.data.inviteCode)).data.usedBy == uid()
-              && getAfter(invitePath(request.resource.data.inviteCode)).data.businessId == bid
-              && getAfter(invitePath(request.resource.data.inviteCode)).data.role == request.resource.data.role
-            )
-          );
+          && request.resource.data.divisions == ['NEW', 'OLD']
+          && request.resource.data.email == request.auth.token.email
+          && request.resource.data.displayName is string && request.resource.data.displayName.size() <= 80
+          && request.resource.data.keys().hasOnly(['uid', 'businessId', 'role', 'displayName', 'email', 'active', 'joinedAt', 'divisions']);
 
         // Only the owner changes other members' role / access. The owner's own record is locked.
         allow update: if isOwner(bid)
@@ -227,7 +230,8 @@ service cloud.firestore {
           && resource.data.role != 'owner'
           && request.resource.data.role in staffRoles()
           && request.resource.data.active is bool
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'active', 'updatedAt']);
+          && validDivisions(request.resource.data.get('divisions', ['NEW', 'OLD']))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'active', 'divisions', 'updatedAt']);
         allow delete: if false;
       }
 
@@ -248,18 +252,22 @@ service cloud.firestore {
         // Finance roles read everything; other staff read their own entries plus the entry types
         // their job needs (queries must filter on createdBy or on type). Reading a non-existent id
         // (resource == null) reveals nothing.
-        allow get: if hasRole(bid, financeRoles())
+        // ...and staff limited to one division only see that division (finance also sees SHARED).
+        allow get: if (hasRole(bid, financeRoles()) && (resource == null || canReadDivision(bid, resource.data.get('divisionId', '')) || resource.data.get('divisionId', '') == 'SHARED'))
           || (isMember(bid) && (resource == null || resource.data.createdBy == uid()
-                                || resource.data.type in readableTypes(myRole(bid))));
-        allow list: if hasRole(bid, financeRoles())
-          || (isMember(bid) && (resource.data.createdBy == uid() || resource.data.type in readableTypes(myRole(bid))));
+                                || (resource.data.type in readableTypes(myRole(bid)) && canReadDivision(bid, resource.data.get('divisionId', '')))));
+        allow list: if (hasRole(bid, financeRoles()) && (canReadDivision(bid, resource.data.get('divisionId', '')) || resource.data.get('divisionId', '') == 'SHARED'))
+          || (isMember(bid) && (resource.data.createdBy == uid()
+                                || (resource.data.type in readableTypes(myRole(bid)) && canReadDivision(bid, resource.data.get('divisionId', '')))));
 
         allow create: if isMember(bid)
           && myRole(bid) in postingRoles(request.resource.data.type)
           && request.resource.data.keys().hasOnly([
-               'id', 'businessId', 'branchId', 'type', 'epochDay', 'amountPaise', 'sourceId', 'narration',
+               'id', 'businessId', 'branchId', 'divisionId', 'type', 'epochDay', 'amountPaise', 'sourceId', 'narration',
                'reversesEntryId', 'createdBy', 'createdAtMillis', 'totalDebitPaise', 'totalCreditPaise',
                'lines', 'schemaVersion', 'syncedAt'])
+          // Every new entry names its division, and the author must work in it.
+          && canWriteDivision(bid, request.resource.data.divisionId)
           && request.resource.data.id == entryId
           && request.resource.data.businessId == bid
           && request.resource.data.branchId is string
@@ -285,12 +293,15 @@ service cloud.firestore {
       // ----- business documents: immutable (sales, purchases, second-hand, consignment, voids) -----
       // Readable by every active member (staff need them for stock); created only by allowed roles.
       match /documents/{docId} {
-        allow get, list: if isMember(bid);
+        allow get, list: if isMember(bid) && canReadDivision(bid, resource.data.get('divisionId', ''));
         allow create: if isMember(bid)
           && myRole(bid) in documentRoles(request.resource.data.docType)
           && request.resource.data.keys().hasOnly([
-               'id', 'businessId', 'branchId', 'docType', 'epochDay', 'number', 'partyId', 'journalEntryId', 'refId', 'body',
+               'id', 'businessId', 'branchId', 'divisionId', 'docType', 'epochDay', 'number', 'partyId', 'journalEntryId', 'refId', 'body',
                'createdBy', 'createdAtMillis', 'schemaVersion', 'syncedAt'])
+          // Documents always belong to NEW or OLD furniture, one the author works in.
+          && request.resource.data.divisionId in ['NEW', 'OLD']
+          && request.resource.data.divisionId in myDivisions(bid)
           && request.resource.data.id == docId
           && request.resource.data.businessId == bid
           && request.resource.data.branchId is string
@@ -315,7 +326,7 @@ service cloud.firestore {
           return d.keys().hasOnly(['id', 'businessId', 'kind', 'data', 'active', 'updatedAtMillis', 'updatedBy', 'createdAtMillis', 'schemaVersion', 'syncedAt'])
             && d.id == recordId
             && d.businessId == bid
-            && d.kind in ['product', 'category', 'party', 'order', 'expense_category']
+            && d.kind in ['product', 'category', 'party', 'order', 'expense_category', 'division_assignment']
             && d.data is map && d.data.size() <= 40
             && d.data.name is string && d.data.name.size() <= 120
             && d.active is bool
@@ -326,14 +337,27 @@ service cloud.firestore {
             && d.syncedAt == request.time;
         }
         allow get, list: if isMember(bid);
+        // Division-bound records (products, orders): the author must work in that division.
+        function divisionOk(d) {
+          return !(d.kind in ['product', 'order']) || d.data.get('division', 'LEGACY') in myDivisions(bid)
+            || (d.data.get('division', 'LEGACY') == 'LEGACY' && hasBothDivisions(bid));
+        }
         allow create: if isMember(bid)
           && myRole(bid) in recordRoles(request.resource.data.kind)
-          && validRecord(request.resource.data);
+          && validRecord(request.resource.data)
+          && divisionOk(request.resource.data);
         allow update: if isMember(bid)
           && myRole(bid) in recordRoles(resource.data.kind)
           && validRecord(request.resource.data)
           && request.resource.data.kind == resource.data.kind
-          && request.resource.data.createdAtMillis == resource.data.createdAtMillis;
+          && request.resource.data.createdAtMillis == resource.data.createdAtMillis
+          && divisionOk(resource.data)
+          // A product's / order's division is permanent: stock is never transferred between divisions.
+          && request.resource.data.data.get('division', 'LEGACY') == resource.data.data.get('division', 'LEGACY')
+            || (isMember(bid) && myRole(bid) in recordRoles(resource.data.kind) && validRecord(request.resource.data)
+                && request.resource.data.kind == resource.data.kind && request.resource.data.createdAtMillis == resource.data.createdAtMillis
+                && resource.data.data.get('division', 'LEGACY') == 'LEGACY' && hasBothDivisions(bid)
+                && request.resource.data.data.get('division', 'LEGACY') in ['NEW', 'OLD']);
         allow delete: if false;
       }
 

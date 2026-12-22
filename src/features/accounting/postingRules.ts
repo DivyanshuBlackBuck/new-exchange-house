@@ -1,12 +1,14 @@
-import { type Paise, add, sub, sumBy } from '@/utils/money';
+import { type Paise, add, allocate, sub, sumBy } from '@/utils/money';
 import type { EpochDay } from '@/utils/dates';
-import { type EntryType, type JournalEntry, type JournalLine, type PaymentMethod, paymentAccount, validateEntry } from './ledger';
+import { type Division, type DivisionScope, type EntryType, type JournalEntry, type JournalLine, type PaymentMethod, paymentAccount, validateEntry } from './ledger';
 
 /** Common header for every entry. `id` doubles as the idempotency key. */
 export interface EntryMeta {
   id: string;
   businessId: string;
   branchId: string;
+  /** Required: the division this transaction belongs to. Never defaulted. */
+  division: DivisionScope;
   date: EpochDay;
   createdBy: string;
   createdAtMillis: number;
@@ -37,6 +39,7 @@ export class PostingError extends Error {}
 
 const L = (account: JournalLine['account'], side: { debit?: Paise; credit?: Paise }, extra: Partial<JournalLine> = {}): JournalLine => ({
   account, debit: side.debit ?? 0, credit: side.credit ?? 0, partyId: extra.partyId ?? null, tag: extra.tag ?? null,
+  ...(extra.division ? { division: extra.division } : {}),
 });
 
 function nonNegative(...values: Paise[]) {
@@ -78,8 +81,9 @@ function inventoryLines(side: 'debit' | 'credit', costs: InventoryCost[] | undef
 }
 
 function build(meta: EntryMeta, type: EntryType, amount: Paise, lines: JournalLine[], reversesEntryId: string | null = null): JournalEntry {
+  if (!meta.division) throw new PostingError('Choose a division');
   const entry: JournalEntry = {
-    id: meta.id, businessId: meta.businessId, branchId: meta.branchId, type, date: meta.date, amount, lines,
+    id: meta.id, businessId: meta.businessId, branchId: meta.branchId, division: meta.division, type, date: meta.date, amount, lines,
     sourceId: meta.sourceId ?? null, narration: (meta.narration ?? '').slice(0, 500), reversesEntryId, createdBy: meta.createdBy,
     createdAtMillis: meta.createdAtMillis,
   };
@@ -171,14 +175,29 @@ export const PostingRules = {
   secondHandPurchase(meta: EntryMeta, p: {
     sellerId: string; purchasePrice: Paise; repairCost?: Paise; transportCost?: Paise; loadingCost?: Paise; otherCost?: Paise;
     payments?: Payment[]; productId?: string | null;
+    /** Several items from one seller: cost per item (must add up to the total). */
+    inventory?: InventoryCost[];
   }): JournalEntry {
     const parts = [p.purchasePrice, p.repairCost ?? 0, p.transportCost ?? 0, p.loadingCost ?? 0, p.otherCost ?? 0];
     nonNegative(...parts);
     const total = sumBy(parts, (x) => x);
     if (total <= 0) throw new PostingError('Total cost must be positive');
     return build(meta, 'second_hand_purchase', total, [
-      L('INVENTORY', { debit: total }, { tag: p.productId ?? null }),
+      ...(p.inventory?.length ? inventoryLines('debit', p.inventory, total) : [L('INVENTORY', { debit: total }, { tag: p.productId ?? null })]),
       ...settleOut(total, p.payments ?? [], p.sellerId, meta.sourceId ?? null),
+    ]);
+  },
+
+  /**
+   * Repair / polishing / material / transport spent on ONE used item after purchase. Capitalised into
+   * that item's inventory cost (not an operating expense), so its profit = sale − full cost.
+   */
+  refurbishment(meta: EntryMeta, r: { productId: string; total: Paise; vendorId: string | null; payments?: Payment[] }): JournalEntry {
+    nonNegative(r.total);
+    if (r.total <= 0) throw new PostingError('Total cost must be positive');
+    return build(meta, 'refurbishment', r.total, [
+      L('INVENTORY', { debit: r.total }, { tag: r.productId }),
+      ...settleOut(r.total, r.payments ?? [], r.vendorId ?? '', meta.sourceId ?? null),
     ]);
   },
 
@@ -284,6 +303,27 @@ export const PostingRules = {
     ]);
   },
 
+  /**
+   * ONE expense shared by both divisions (rent, electricity…). Paid once from the shop's pooled money
+   * (SHARED); each division carries only its allocated part. The inter-division lines keep every
+   * division balanced and cancel out in the combined books, so the expense is counted exactly once.
+   */
+  sharedExpense(meta: EntryMeta, categoryCode: string, allocation: Record<Division, Paise>, method: PaymentMethod): JournalEntry {
+    if (meta.division !== 'SHARED') throw new PostingError('A shared expense belongs to SHARED');
+    if (!categoryCode.trim()) throw new PostingError('Choose a category');
+    const parts = (['NEW', 'OLD'] as Division[]).map((d) => [d, allocation[d]] as const);
+    if (parts.some(([, v]) => !Number.isSafeInteger(v) || v < 0)) throw new PostingError('Allocation cannot be negative');
+    const total = parts.reduce((a, [, v]) => add(a, v), 0);
+    if (total <= 0) throw new PostingError('Expense must be positive');
+    const lines: JournalLine[] = [];
+    for (const [d, v] of parts) {
+      if (!v) continue;
+      lines.push(L('OPERATING_EXPENSES', { debit: v }, { tag: categoryCode, division: d }), L('INTER_DIVISION', { credit: v }, { division: d }));
+    }
+    lines.push(L('INTER_DIVISION', { debit: total }, { division: 'SHARED' }), L(paymentAccount(method), { credit: total }, { tag: cardTag(method), division: 'SHARED' }));
+    return build(meta, 'expense', total, lines);
+  },
+
   /** Moving money between Cash / Bank / UPI: no income or expense. */
   transfer(meta: EntryMeta, from: PaymentMethod, to: PaymentMethod, amount: Paise): JournalEntry {
     if (paymentAccount(from) === paymentAccount(to)) throw new PostingError('Choose two different accounts');
@@ -324,11 +364,36 @@ export const PostingRules = {
   reversal(meta: EntryMeta, original: JournalEntry): JournalEntry {
     if (original.type === 'reversal') throw new PostingError('A reversal cannot itself be reversed; post a new entry');
     return build(
-      { ...meta, sourceId: meta.sourceId ?? original.sourceId ?? null },
+      { ...meta, division: original.division, sourceId: meta.sourceId ?? original.sourceId ?? null },
       'reversal',
       original.amount,
-      original.lines.map((l) => ({ ...l, debit: l.credit, credit: l.debit })),
+      original.lines.map((l) => ({ ...l, division: l.division ?? original.division, debit: l.credit, credit: l.debit })),
       original.id,
     );
   },
 };
+
+export type AllocationMode = 'equal' | 'percent' | 'fixed';
+export class AllocationError extends Error {}
+
+/**
+ * Splits a shared expense between NEW and OLD exactly in paise.
+ *  • equal: 50/50 (the odd paisa goes to NEW, deterministically)
+ *  • percent: basis points that must total 10,000 (= 100 %)
+ *  • fixed: amounts that must add up exactly to the total
+ */
+export function allocateShared(total: Paise, mode: AllocationMode, value: { NEW: number; OLD: number } = { NEW: 1, OLD: 1 }): Record<Division, Paise> {
+  if (!Number.isSafeInteger(total) || total <= 0) throw new AllocationError('total');
+  if (mode === 'fixed') {
+    if (![value.NEW, value.OLD].every((v) => Number.isSafeInteger(v) && v >= 0)) throw new AllocationError('negative');
+    if (add(value.NEW, value.OLD) !== total) throw new AllocationError('fixed_sum');
+    return { NEW: value.NEW, OLD: value.OLD };
+  }
+  const w = mode === 'equal' ? [1, 1] : [value.NEW, value.OLD];
+  if (mode === 'percent') {
+    if (!w.every((v) => Number.isSafeInteger(v) && v >= 0)) throw new AllocationError('negative');
+    if (w[0] + w[1] !== 10_000) throw new AllocationError('percent_sum');
+  }
+  const [n, o] = allocate(total, w);
+  return { NEW: n, OLD: o };
+}

@@ -79,6 +79,27 @@ stored as an editable total.
 
 ---
 
+## Divisions (schema v3, 2026-12-22)
+
+- `Division = 'NEW' | 'OLD'`; journal entries may also be `'SHARED'` (pooled money).
+- **SQLite v3** adds a `divisionId` column to `journal_entries`, `journal_lines`, `documents` and `records`, plus
+  indexes on division. The migration runs `classifyUnassigned` (`src/features/divisions/classify.ts`), which never
+  guesses. A copy of the database is saved to `Documents/db-backups/` before the migration.
+- **Firestore fields:**
+  - journal entry: `divisionId`; each line: `v` (the line's division when it differs from the entry's).
+  - document: `divisionId` (NEW/OLD).
+  - record: `data.division` (products and orders; permanent).
+  - member/invite: `divisions` (array).
+- **Per-division balance:** every entry's debits equal its credits *within each division* (`validateEntry`,
+  `isBalanced`). A shared expense posts:
+  - OPEX debit and INTER_DIVISION credit, per division;
+  - INTER_DIVISION debit and money credit, in SHARED.
+- **`division_assignment` records** (owner only) hold the owner's classification of a pre-division record
+  (`targetType` product/document/entry, `targetId`, `division`, `reason`). They only fill a missing division.
+- New account **INTER_DIVISION (3500, equity)**. New document and entry type **`refurbishment`**: INVENTORY debit
+  tagged with the product, against money or PAYABLES tagged with the document.
+- Second-hand purchase bodies hold `items[]`, one per used item, each with its own cost.
+
 ## Firestore collections
 
 All business data is nested under `businesses/{businessId}` so the rules can scope every access.
@@ -95,15 +116,36 @@ businesses/{bid}/journal_entries/{entryId}   immutable financial ledger
 businesses/{bid}/audit_logs/{logId}          immutable audit trail
 ```
 
+### `app/business` (single-business pointer)
+`businessId`, `name`, `createdBy`, `createdAt`. This app runs **one** business, New Exchange House. This document
+says which one. It is created **once**: atomically with the business during the owner's one-time setup, or by the
+owner of an already existing business named "New Exchange House". The rules make it write-once (no update or
+delete) and refuse creating any business while it exists. Any signed-in user can read it, so staff can join, but
+the business data itself still requires active membership.
+
 ### `users/{uid}`
 `uid`, `email`, `displayName`, `activeBusinessId` (must be a business you are a member of), `createdAt`.
 
 ### `users/{uid}/private/preferences`
 `theme` (`system|light|dark`), `language` (`en|hi`). Only that user can read or write it.
 
-### `invites/{code}`
-`code` (10 chars, no 0/O/1/I/L), `businessId`, `businessName`, `role` (staff roles only), `createdBy`,
-`createdAt`, `expiresAt` (≤ 7 days), `status` (`pending|used|revoked`), `usedBy`, `usedAt`.
+### `invites/{code}` (retired 2026-12-22)
+Old invite codes are kept untouched but the rules deny all reads and writes. Access now comes from
+access requests (below).
+
+### Self-join on signup
+- A new account creates its own `members/{uid}` with `role: 'sales'`, `active: true` and
+  `divisions: ['NEW', 'OLD']`, its own email, and nothing else. The rules allow exactly this, and only for the
+  home business.
+- Only the owner can change the role or deactivate the member.
+
+### `login_names/{sha256(normalised full name)}/accounts/{uid}`
+`uid`, `email`, `name` (normalised: trimmed, whitespace collapsed, lower case), `updatedAt`.
+- Used to sign in with a full name.
+- The rules accept an entry only for the account's own token name and email.
+- A lookup is allowed with `limit ≤ 2`, and only when the exact name key is known. Two results mean a duplicate
+  name, and the person must use their email.
+- There is no collection-group read, so the entries cannot be browsed.
 
 ### `businesses/{bid}`
 `id`, `name`, `ownerUid`, `address`, `phone`, `email`, `gstin`, `currency` (`INR`), `invoicePrefix`,

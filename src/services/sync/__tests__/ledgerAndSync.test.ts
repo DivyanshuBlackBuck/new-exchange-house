@@ -18,7 +18,7 @@ const TODAY = epochDayOf(2026, 12, 6);
 
 let seq = 0;
 const meta = (o: Partial<EntryMeta> = {}): EntryMeta => ({
-  id: `e${++seq}`, businessId: 'b1', branchId: 'main', date: TODAY, createdBy: 'owner', createdAtMillis: 1_000 + seq, ...o,
+  id: `e${++seq}`, businessId: 'b1', branchId: 'main', division: 'NEW', date: TODAY, createdBy: 'owner', createdAtMillis: 1_000 + seq, ...o,
 });
 const cash = (r: number) => [{ method: 'cash' as const, amount: rs(r) }];
 
@@ -167,5 +167,19 @@ describe('sync', () => {
     const remote = new FakeRemote();
     expect(await createSyncEngine(reopened, remote).run('b1', 'owner')).toEqual({ kind: 'success' });
     expect((await syncDao.counts(reopened)).total).toBe(0);
+  });
+
+  it('shared phone after logout: only the signed-in user changes upload; others stay queued, none lost', async () => {
+    const { db, repo, remote, engine } = await setup();
+    for (let i = 0; i < 30; i++) await repo.post(PostingRules.expense(meta({ id: `other-${i}`, createdBy: 'previous-user' }), 'rent', rs(1), 'cash'), 'a');
+    await repo.post(PostingRules.expense(meta({ id: 'mine', createdBy: 'owner' }), 'rent', rs(2), 'cash'), 'a');
+    expect((await engine.run('b1', 'owner')).kind).toBe('success');
+    expect(remote.docs.has(`b1/${JOURNAL_ENTRIES}/mine`)).toBe(true);
+    expect(remote.docs.has(`b1/${JOURNAL_ENTRIES}/other-0`)).toBe(false);
+    const c = await syncDao.counts(db);
+    expect(c.failed).toBe(0);
+    expect(c.pending).toBeGreaterThanOrEqual(30); // still queued for "previous-user"
+    expect((await engine.run('b1', 'previous-user')).kind).toBe('success');
+    expect((await syncDao.counts(db)).total).toBe(0);
   });
 });

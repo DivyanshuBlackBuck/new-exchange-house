@@ -1,4 +1,4 @@
-import type { BusinessDocument, DocBodies, DocType } from '@/features/documents/types';
+import { type BusinessDocument, type DocBodies, type DocType, secondHandItems } from '@/features/documents/types';
 
 export interface Movement { productId: string; qty: number }
 
@@ -17,7 +17,9 @@ export function movementsOf(doc: Pick<BusinessDocument, 'docType' | 'body'>): Mo
     case 'purchase':
       return (b as DocBodies['purchase']).items.map((i) => ({ productId: i.productId, qty: i.qty }));
     case 'second_hand_purchase':
-      return [{ productId: (b as DocBodies['second_hand_purchase']).productId, qty: 1 }];
+      return secondHandItems(b as DocBodies['second_hand_purchase']).map((i) => ({ productId: i.productId, qty: 1 }));
+    case 'refurbishment':
+      return [];
     case 'consignment_intake': {
       const c = b as DocBodies['consignment_intake'];
       return [{ productId: c.productId, qty: c.qty }];

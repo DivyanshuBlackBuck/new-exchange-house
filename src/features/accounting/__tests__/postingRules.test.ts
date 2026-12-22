@@ -5,7 +5,7 @@ import { type JournalEntry, type AccountKey, UnbalancedEntryError, validateEntry
 import { netsOf, partyBalance, position, profitAndLoss } from '../calculator';
 
 let seq = 0;
-const meta = (): EntryMeta => ({ id: `e${++seq}`, businessId: 'b1', branchId: 'main', date: 20_000, createdBy: 'u1', createdAtMillis: 0 });
+const meta = (): EntryMeta => ({ id: `e${++seq}`, businessId: 'b1', branchId: 'main', division: 'NEW', date: 20_000, createdBy: 'u1', createdAtMillis: 0 });
 const cash = (r: number): Payment[] => [{ method: 'cash', amount: rs(r) }];
 const pnl = (...e: JournalEntry[]) => profitAndLoss(netsOf(e));
 const pos = (...e: JournalEntry[]) => position(netsOf(e));

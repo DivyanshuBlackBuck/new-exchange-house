@@ -1,8 +1,7 @@
 import { add, formatCompact, formatINR, mul, MoneyError, parseRupees, rupees } from '../money';
 import { validators } from '../validators';
 import { epochDayOf, financialYearRange, lastNDays, monthRange, toIso, weekRange } from '../dates';
-import { newInviteCode } from '../ids';
-import { can, invitableBy, INVITABLE_ROLES } from '@/types/roles';
+import { can, assignableBy, ASSIGNABLE_ROLES } from '@/types/roles';
 
 describe('money', () => {
   it('parses exactly', () => {
@@ -34,18 +33,15 @@ describe('validators', () => {
     expect(validators.email('owner@shop.in')).toBeNull();
     expect(validators.email('')).toBe('required');
     expect(validators.email('owner@')).toBe('invalid_format');
-    expect(validators.password('abc12345')).toBeNull();
-    expect(validators.password('abc1')).toBe('too_short');
-    expect(validators.password('abcdefgh')).toBe('invalid_format');
+    // Only the Firebase minimum (6 characters): numbers only, letters only, any case, symbols optional.
+    for (const ok of ['123456', 'abcdef', 'ABCDEF', 'abc123', 'Ab1!xy', '      ']) expect(validators.password(ok)).toBeNull();
+    expect(validators.password('12345')).toBe('too_short');
+    expect(validators.password('')).toBe('required');
     expect(validators.phone('')).toBeNull();
     expect(validators.phone('+91 9876543210')).toBeNull();
     expect(validators.phone('12345')).toBe('invalid_format');
     expect(validators.gstin('27AAPFU0939F1ZV')).toBeNull();
     expect(validators.gstin('27AAPFU0939F1Z')).toBe('invalid_format');
-  });
-  it('generated invite codes are valid', () => {
-    for (let i = 0; i < 200; i++) expect(validators.inviteCode(newInviteCode())).toBeNull();
-    expect(validators.inviteCode('ABCDEFGHI0')).toBe('invalid_format');
   });
 });
 
@@ -69,8 +65,8 @@ describe('roles', () => {
     expect(can('sales', 'view_financial_summary')).toBe(false);
     expect(can('inventory', 'view_reports')).toBe(false);
     expect(can('accountant', 'manage_members')).toBe(false);
-    expect(INVITABLE_ROLES).not.toContain('owner');
-    expect(invitableBy('manager')).not.toContain('manager');
-    expect(invitableBy('sales')).toEqual([]);
+    expect(ASSIGNABLE_ROLES).not.toContain('owner');
+    expect(assignableBy('manager')).not.toContain('manager');
+    expect(assignableBy('sales')).toEqual([]);
   });
 });

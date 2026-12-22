@@ -9,9 +9,9 @@ import type { EpochDay } from '@/utils/dates';
 import { newId } from '@/utils/ids';
 import { type Paise, add, mul, sub, sumBy } from '@/utils/money';
 import { balances } from './balances';
-import { emptyParty, nextRecord, validateParty } from './catalog';
+import { divisionOfProduct, emptyParty, nextRecord, validateParty } from './catalog';
 import { returnedQtyOf } from './documents';
-import { type Ctx, Invalid, checkDate, checkPayments, checkText, deny, metaOf, nowOf, paid, run } from './context';
+import { type Ctx, Invalid, assertDivision, checkDate, checkPayments, checkText, deny, metaOf, nowOf, paid, run, txDivision } from './context';
 
 export interface CartLine { productId: string; qty: number; unitPaise: Paise; discountPaise: Paise; taxBps: number }
 
@@ -41,6 +41,7 @@ export interface SaleInput {
 export function createSale(ctx: Ctx, s: SaleInput) {
   return run(async () => {
     if (!canCreateDoc(ctx.role, 'sale') || !canPostEntry(ctx.role, 'sale')) throw deny();
+    const division = txDivision(ctx);
     checkDate(ctx, s.date);
     if (!s.lines.length) throw new Invalid('items', 'required');
     if (s.lines.length > MAX_DOC_ITEMS) throw new Invalid('items', 'too_many_items');
@@ -72,6 +73,8 @@ export function createSale(ctx: Ctx, s: SaleInput) {
       const p = products[i], pl = priced.lines[i];
       if (!p || p.kind !== 'product') throw new Invalid(`item:${i}`, 'required');
       if (!p.active) throw new Invalid(`item:${i}`, 'inactive');
+      // Strict separation: a NEW sale can only take NEW stock, an OLD sale only OLD stock.
+      if ((await divisionOfProduct(ctx, p.id)) !== division) throw new Invalid(`item:${i}`, 'wrong_division');
       const base = {
         productId: p.id, name: p.data.name, qty: pl.qty, unitPaise: pl.unitPaise, discountPaise: pl.discount, netPaise: pl.net,
         taxBps: pl.taxBps, taxPaise: pl.tax,
@@ -96,17 +99,17 @@ export function createSale(ctx: Ctx, s: SaleInput) {
     const due = sub(sub(total, paidNow), advance);
     if ((due > 0 || advance > 0) && !customer) throw new Invalid('customer', 'customer_required');
     if (customer && advance > 0) {
-      const available = await balances.customerAdvance(ctx.repo, ctx.businessId, customer.id);
+      const available = await balances.customerAdvance(ctx.repo, ctx.businessId, customer.id, division);
       if (advance > available) throw new Invalid('advance', 'exceeds_due');
     }
     if (customer && due > 0 && customer.data.creditLimitPaise > 0) {
-      const owed = await balances.customerDue(ctx.repo, ctx.businessId, customer.id);
+      const owed = await balances.customerDue(ctx.repo, ctx.businessId, customer.id, division);
       if (add(owed, due) > customer.data.creditLimitPaise) throw new Invalid('payments', 'exceeds_due');
     }
 
     const docId = s.opId;
     const entryId = `${s.opId}-je`;
-    const entry = PostingRules.sale(metaOf(ctx, entryId, s.date, docId, `Invoice ${s.number}`), {
+    const entry = PostingRules.sale(metaOf(ctx, entryId, s.date, docId, `Invoice ${s.number}`, division), {
       customerId: customer?.id ?? null, items: saleItems, tax: priced.tax, deliveryCharge: priced.delivery, payments, advanceApplied: advance,
     });
     const body: SaleBody = {
@@ -115,11 +118,12 @@ export function createSale(ctx: Ctx, s: SaleInput) {
       customerPhone: customer?.data.phone ?? '', orderId: s.orderId ?? null, notes: (s.notes ?? '').trim(),
     };
     const doc: BusinessDocument<'sale'> = {
-      id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'sale', date: s.date, number: s.number,
+      id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'sale', date: s.date, number: s.number,
       partyId: customer?.id ?? null, journalEntryId: entryId, refId: s.orderId ?? null, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
     };
     if (s.orderId) {
       const order = await ctx.repo.getRecord<'order'>(s.orderId);
+      if (order && order.kind === 'order' && order.data.division && order.data.division !== division) throw new Invalid('order', 'wrong_division');
       if (order && order.kind === 'order') records.push(nextRecord(ctx, 'order', order.id, { ...order.data, saleId: docId }, order.active, order));
     }
     const need = new Map<string, number>();
@@ -152,6 +156,7 @@ export function createSaleReturn(ctx: Ctx, r: { opId: string; saleId: string; da
     if (!sale || sale.docType !== 'sale') throw new Invalid('sale', 'required');
     if (sale.voided) throw new Invalid('sale', 'already_voided');
     if (r.date < sale.date) throw new Invalid('date', 'invalid_format');
+    const division = assertDivision(ctx, sale.division);
     const before = await returnedQty(ctx, sale.id);
     const items: DocItem[] = [];
     const saleItems: SaleItem[] = [];
@@ -177,12 +182,12 @@ export function createSaleReturn(ctx: Ctx, r: { opId: string; saleId: string; da
     if (refunded > total) throw new Invalid('refunds', 'exceeds_total');
     if (!sale.partyId && refunded !== total) throw new Invalid('refunds', 'customer_required');
     const docId = r.opId, entryId = `${r.opId}-je`;
-    const entry = PostingRules.saleReturn(metaOf(ctx, entryId, r.date, docId, `Return for ${sale.number}`),
+    const entry = PostingRules.saleReturn(metaOf(ctx, entryId, r.date, docId, `Return for ${sale.number}`, division),
       { customerId: sale.partyId, items: saleItems, tax, refunds });
     await ctx.repo.commit({
       opId: r.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'sale.return', entries: [entry],
       documents: [{
-        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'sale_return', date: r.date, number: `${sale.number}-R`,
+        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'sale_return', date: r.date, number: `${sale.number}-R`,
         partyId: sale.partyId, journalEntryId: entryId, refId: sale.id, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
         body: { saleId: sale.id, saleNumber: sale.number ?? '', items, netPaise: net, taxPaise: tax, totalPaise: total, refunds, creditPaise: sub(total, refunded), reason: r.reason.trim() },
       }],
@@ -207,9 +212,15 @@ export function receivePayment(ctx: Ctx, p: { opId: string; customerId: string; 
     const amount = paid(payments);
     if (amount <= 0) throw new Invalid('amount', 'required');
     const c = await partyOf(ctx, p.customerId);
-    const due = await balances.customerDue(ctx.repo, ctx.businessId, c.id);
+    // The payment settles only the chosen division's balance (never the other division's).
+    const division = txDivision(ctx);
+    if (p.invoiceId) {
+      const inv = await ctx.repo.getDocument(p.invoiceId);
+      if (inv && inv.division !== division) throw new Invalid('invoice', 'wrong_division');
+    }
+    const due = await balances.customerDue(ctx.repo, ctx.businessId, c.id, division);
     if (amount > due) throw new Invalid('amount', 'exceeds_due');
-    const e = PostingRules.customerReceipt(metaOf(ctx, p.opId, p.date, p.invoiceId ?? null, p.note?.trim() || `Payment from ${c.data.name}`), c.id, payments, p.invoiceId ?? null);
+    const e = PostingRules.customerReceipt(metaOf(ctx, p.opId, p.date, p.invoiceId ?? null, p.note?.trim() || `Payment from ${c.data.name}`, division), c.id, payments, p.invoiceId ?? null);
     await ctx.repo.commit({
       opId: p.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'payment.receive', entries: [e],
       audit: { recordType: 'party', recordId: c.id, after: { amount, invoiceId: p.invoiceId ?? null } },
@@ -226,7 +237,8 @@ export function takeAdvance(ctx: Ctx, p: { opId: string; customerId: string; pay
     const payments = checkPayments(p.payments);
     if (paid(payments) <= 0) throw new Invalid('amount', 'required');
     const c = await partyOf(ctx, p.customerId);
-    const e = PostingRules.customerAdvance(metaOf(ctx, p.opId, p.date, p.orderId ?? null, `Advance from ${c.data.name}`), c.id, payments, p.orderId ?? null);
+    const division = txDivision(ctx);
+    const e = PostingRules.customerAdvance(metaOf(ctx, p.opId, p.date, p.orderId ?? null, `Advance from ${c.data.name}`, division), c.id, payments, p.orderId ?? null);
     await ctx.repo.commit({
       opId: p.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'payment.advance', entries: [e],
       audit: { recordType: 'party', recordId: c.id, after: { amount: paid(payments), orderId: p.orderId ?? null } },
@@ -244,11 +256,12 @@ export function refundCustomer(ctx: Ctx, p: { opId: string; customerId: string; 
     const amount = paid(payments);
     if (amount <= 0) throw new Invalid('amount', 'required');
     const c = await partyOf(ctx, p.customerId);
+    const division = txDivision(ctx);
     const available = p.from === 'advance'
-      ? await balances.customerAdvance(ctx.repo, ctx.businessId, c.id)
-      : -(await balances.customerDue(ctx.repo, ctx.businessId, c.id)) || 0;
+      ? await balances.customerAdvance(ctx.repo, ctx.businessId, c.id, division)
+      : -(await balances.customerDue(ctx.repo, ctx.businessId, c.id, division)) || 0;
     if (amount > available) throw new Invalid('amount', 'exceeds_due');
-    const e = PostingRules.refund(metaOf(ctx, p.opId, p.date, null, p.note?.trim() || `Refund to ${c.data.name}`), c.id, payments, p.from);
+    const e = PostingRules.refund(metaOf(ctx, p.opId, p.date, null, p.note?.trim() || `Refund to ${c.data.name}`, division), c.id, payments, p.from);
     await ctx.repo.commit({
       opId: p.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'payment.refund', entries: [e],
       audit: { recordType: 'party', recordId: c.id, after: { amount, from: p.from } },

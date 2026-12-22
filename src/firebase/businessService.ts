@@ -1,22 +1,21 @@
 import {
-  type DocumentSnapshot, Timestamp, collection, doc, onSnapshot, query, runTransaction, serverTimestamp, setDoc,
-  updateDoc, where, writeBatch,
+  type DocumentSnapshot, Timestamp, collection, doc, getDoc, getDocFromServer, onSnapshot, serverTimestamp, setDoc, updateDoc, writeBatch,
 } from 'firebase/firestore';
 import { firestore } from './client';
 import { toAppError } from './errors';
 import {
-  AppError, MAIN_BRANCH_ID, type AuthUser, type Business, type Invite, type InviteStatus, type Member, type Result, type UserProfile,
-  fail, ok,
+  type AuthUser, parseDivisions, type Business, type Member, type Result, type UserProfile, fail, ok,
 } from '@/types/models';
 import { isRole, type Role } from '@/types/roles';
-import { newId, newInviteCode } from '@/utils/ids';
+import type { Division } from '@/features/accounting/ledger';
 
-export const INVITE_VALID_DAYS = 7;
 const db = () => firestore();
 const userRef = (uid: string) => doc(db(), 'users', uid);
 const businessRef = (bid: string) => doc(db(), 'businesses', bid);
 const memberRef = (bid: string, uid: string) => doc(db(), 'businesses', bid, 'members', uid);
-const inviteRef = (code: string) => doc(db(), 'invites', code);
+/** The single business this app runs (see firestore.rules → app/business). */
+const homeRef = () => doc(db(), 'app', 'business');
+export interface HomeBusiness { businessId: string; name: string }
 
 /**
  * Offline with an empty cache Firestore can report "document missing" from cache; treating that as
@@ -27,7 +26,10 @@ const authoritative = (s: DocumentSnapshot) => s.exists() || !s.metadata.fromCac
 const toProfile = (s: DocumentSnapshot, user: AuthUser): UserProfile | null => {
   if (!s.exists()) return null;
   const d = s.data();
-  return { uid: user.uid, email: d.email ?? user.email, displayName: d.displayName ?? user.displayName ?? '', activeBusinessId: d.activeBusinessId ?? null };
+  return {
+    uid: user.uid, email: d.email ?? user.email, displayName: d.displayName ?? user.displayName ?? '', phone: typeof d.phone === 'string' ? d.phone : '',
+    activeBusinessId: d.activeBusinessId ?? null,
+  };
 };
 const toBusiness = (s: DocumentSnapshot): Business | null => {
   if (!s.exists()) return null;
@@ -45,24 +47,9 @@ const toMember = (s: DocumentSnapshot, bid: string): Member | null => {
   return {
     uid: s.id, businessId: bid, role: d.role, displayName: d.displayName ?? '', email: d.email ?? '', active: d.active === true,
     joinedAtMillis: d.joinedAt instanceof Timestamp ? d.joinedAt.toMillis() : null,
+    divisions: parseDivisions(d.divisions, d.role),
   };
 };
-const toInvite = (s: DocumentSnapshot): Invite | null => {
-  const d = s.data();
-  if (!d || !isRole(d.role) || typeof d.businessId !== 'string') return null;
-  const status: InviteStatus = d.status === 'pending' || d.status === 'used' || d.status === 'revoked' ? d.status : 'expired';
-  return {
-    code: s.id, businessId: d.businessId, businessName: d.businessName ?? '', role: d.role, createdBy: d.createdBy ?? '',
-    expiresAtMillis: d.expiresAt instanceof Timestamp ? d.expiresAt.toMillis() : 0, status, usedBy: d.usedBy ?? null,
-  };
-};
-
-const memberDoc = (bid: string, user: AuthUser, role: Role, inviteCode: string | null) => ({
-  uid: user.uid, businessId: bid, role, displayName: user.displayName ?? user.email, email: user.email, active: true, inviteCode,
-  joinedAt: serverTimestamp(),
-});
-const userDoc = (user: AuthUser, bid: string) => ({ uid: user.uid, email: user.email, displayName: user.displayName ?? user.email, activeBusinessId: bid });
-
 export interface SessionSnapshot { profile: UserProfile | null; business: Business | null; member: Member | null }
 
 /**
@@ -89,63 +76,50 @@ export const businessService = {
     return () => { stopInner(); outer(); };
   },
 
-  async createBusiness(user: AuthUser, b: Omit<Business, 'id' | 'ownerUid' | 'currency' | 'defaultTaxBps' | 'invoiceNote' | 'upiId'>): Promise<Result<string>> {
+  /**
+   * Which business this app runs, from the server (null = not set up yet). Throws when offline so
+   * callers can fall back to the last known value.
+   */
+  async homeBusiness(): Promise<HomeBusiness | null> {
+    const s = await getDocFromServer(homeRef());
+    if (!s.exists() || typeof s.get('businessId') !== 'string') return null;
+    return { businessId: s.get('businessId'), name: String(s.get('name') ?? '') };
+  },
+
+  /** True if the user is an active member of the business. */
+  async isActiveMember(businessId: string, uid: string): Promise<boolean> {
     try {
-      const bid = newId();
-      const batch = writeBatch(db());
-      batch.set(businessRef(bid), {
-        id: bid, name: b.name, ownerUid: user.uid, address: b.address, phone: b.phone, email: b.email, gstin: b.gstin,
-        currency: 'INR', invoicePrefix: b.invoicePrefix, lowStockThreshold: b.lowStockThreshold,
-        createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
-      });
-      batch.set(memberRef(bid, user.uid), memberDoc(bid, user, 'owner', null));
-      batch.set(doc(db(), 'businesses', bid, 'branches', MAIN_BRANCH_ID), {
-        id: MAIN_BRANCH_ID, businessId: bid, name: 'Main', address: b.address, createdAt: serverTimestamp(),
-      });
-      batch.set(userRef(user.uid), userDoc(user, bid), { merge: true });
-      await batch.commit();
-      return ok(bid);
+      const m = await getDoc(memberRef(businessId, uid));
+      return m.exists() && m.get('active') === true;
+    } catch {
+      return false;
+    }
+  },
+
+  /** Points the user's profile at a business they are a member of. */
+  async setActiveBusiness(user: AuthUser, businessId: string): Promise<Result<void>> {
+    try {
+      await setDoc(userRef(user.uid), { activeBusinessId: businessId }, { merge: true });
+      return ok(undefined);
     } catch (e) {
       return fail(toAppError(e));
     }
   },
 
-  async joinWithInvite(user: AuthUser, code: string, now = Date.now()): Promise<Result<string>> {
+  /**
+   * Normal signup: the signed-in account joins New Exchange House by itself as "sales" (the most
+   * limited role) in both divisions, and its profile points at the business — one batch. Never owner
+   * (firestore.rules allow only exactly this). The owner can change the role or deactivate later.
+   */
+  async joinHomeBusiness(user: AuthUser, businessId: string, displayName: string): Promise<Result<void>> {
     try {
-      const bid = await runTransaction(db(), async (tx) => {
-        const snap = await tx.get(inviteRef(code));
-        const invite = snap.exists() ? toInvite(snap) : null;
-        if (!invite || invite.status !== 'pending') throw new AppError('invite_invalid');
-        if (invite.expiresAtMillis < now) throw new AppError('invite_expired');
-        if ((await tx.get(memberRef(invite.businessId, user.uid))).exists()) throw new AppError('already_member');
-        tx.update(inviteRef(code), { status: 'used', usedBy: user.uid, usedAt: serverTimestamp() });
-        tx.set(memberRef(invite.businessId, user.uid), memberDoc(invite.businessId, user, invite.role, code));
-        tx.set(userRef(user.uid), userDoc(user, invite.businessId), { merge: true });
-        return invite.businessId;
+      const b = writeBatch(db());
+      b.set(memberRef(businessId, user.uid), {
+        uid: user.uid, businessId, role: 'sales', displayName: (displayName.trim() || user.email).slice(0, 80), email: user.email, active: true,
+        divisions: ['NEW', 'OLD'], joinedAt: serverTimestamp(),
       });
-      return ok(bid);
-    } catch (e) {
-      return fail(toAppError(e));
-    }
-  },
-
-  async createInvite(businessId: string, businessName: string, role: Role, createdBy: string, now = Date.now()): Promise<Result<Invite>> {
-    try {
-      const code = newInviteCode();
-      const expires = now + INVITE_VALID_DAYS * 86_400_000;
-      await setDoc(inviteRef(code), {
-        code, businessId, businessName, role, createdBy, createdAt: serverTimestamp(), expiresAt: Timestamp.fromMillis(expires),
-        status: 'pending', usedBy: null,
-      });
-      return ok({ code, businessId, businessName, role, createdBy, expiresAtMillis: expires, status: 'pending', usedBy: null });
-    } catch (e) {
-      return fail(toAppError(e));
-    }
-  },
-
-  async revokeInvite(code: string): Promise<Result<void>> {
-    try {
-      await updateDoc(inviteRef(code), { status: 'revoked' });
+      b.set(userRef(user.uid), { uid: user.uid, email: user.email, activeBusinessId: businessId }, { merge: true });
+      await b.commit();
       return ok(undefined);
     } catch (e) {
       return fail(toAppError(e));
@@ -158,15 +132,10 @@ export const businessService = {
       () => cb(null));
   },
 
-  observeInvites(businessId: string, cb: (i: Invite[]) => void): () => void {
-    return onSnapshot(query(collection(db(), 'invites'), where('businessId', '==', businessId), where('status', '==', 'pending')),
-      (s) => cb(s.docs.flatMap((d) => toInvite(d) ?? []).sort((a, b) => b.expiresAtMillis - a.expiresAtMillis)),
-      () => cb([]));
-  },
-
-  async updateMember(businessId: string, uid: string, role: Role, active: boolean): Promise<Result<void>> {
+  /** Owner only (rules): role, access and which divisions (NEW / OLD) the staff member works in. */
+  async updateMember(businessId: string, uid: string, role: Role, active: boolean, divisions: Division[] = ['NEW', 'OLD']): Promise<Result<void>> {
     try {
-      await updateDoc(memberRef(businessId, uid), { role, active, updatedAt: serverTimestamp() });
+      await updateDoc(memberRef(businessId, uid), { role, active, divisions, updatedAt: serverTimestamp() });
       return ok(undefined);
     } catch (e) {
       return fail(toAppError(e));

@@ -52,30 +52,30 @@ export function checksumOf(text: string): string {
 export async function createBackup(db: SqlDb, meta: { businessId: string; businessName: string; exportedBy: string; appVersion: string }, now = Date.now()): Promise<BackupFile> {
   const bid = meta.businessId;
   const entries = await db.all<{
-    id: string; businessId: string; branchId: string; type: string; entryEpochDay: number; amountPaise: number; sourceId: string | null; narration: string;
+    id: string; businessId: string; branchId: string; divisionId: string | null; type: string; entryEpochDay: number; amountPaise: number; sourceId: string | null; narration: string;
     reversesEntryId: string | null; createdBy: string; createdAtMillis: number; synced: number;
   }>('SELECT * FROM journal_entries WHERE businessId = ? ORDER BY createdAtMillis, id', [bid]);
-  const lines = await db.all<{ entryId: string; accountCode: string; debitPaise: number; creditPaise: number; partyId: string | null; tag: string | null }>(
-    'SELECT entryId, accountCode, debitPaise, creditPaise, partyId, tag FROM journal_lines WHERE businessId = ? ORDER BY entryId, lineNo', [bid]);
+  const lines = await db.all<{ entryId: string; accountCode: string; debitPaise: number; creditPaise: number; partyId: string | null; tag: string | null; divisionId: string | null }>(
+    'SELECT entryId, accountCode, debitPaise, creditPaise, partyId, tag, divisionId FROM journal_lines WHERE businessId = ? ORDER BY entryId, lineNo', [bid]);
   const byEntry = new Map<string, JournalEntryDto['lines']>();
   for (const l of lines) {
     if (!byEntry.has(l.entryId)) byEntry.set(l.entryId, []);
-    byEntry.get(l.entryId)!.push({ a: l.accountCode, d: l.debitPaise, c: l.creditPaise, p: l.partyId, t: l.tag });
+    byEntry.get(l.entryId)!.push({ a: l.accountCode, d: l.debitPaise, c: l.creditPaise, p: l.partyId, t: l.tag, v: l.divisionId });
   }
   const journal_entries = entries.map((e) => {
     const ls = byEntry.get(e.id) ?? [];
     const td = ls.reduce((s, l) => s + l.d, 0), tc = ls.reduce((s, l) => s + l.c, 0);
     return {
-      id: e.id, businessId: e.businessId, branchId: e.branchId, type: e.type, epochDay: e.entryEpochDay, amountPaise: e.amountPaise, sourceId: e.sourceId,
+      id: e.id, businessId: e.businessId, branchId: e.branchId, divisionId: e.divisionId, type: e.type, epochDay: e.entryEpochDay, amountPaise: e.amountPaise, sourceId: e.sourceId,
       narration: e.narration, reversesEntryId: e.reversesEntryId, createdBy: e.createdBy, createdAtMillis: e.createdAtMillis,
       totalDebitPaise: td, totalCreditPaise: tc, lines: ls, synced: !!e.synced,
     };
   });
   const documents = (await db.all<{
-    id: string; businessId: string; branchId: string; docType: string; entryEpochDay: number; number: string | null; partyId: string | null;
+    id: string; businessId: string; branchId: string; divisionId: string | null; docType: string; entryEpochDay: number; number: string | null; partyId: string | null;
     journalEntryId: string | null; refId: string | null; bodyJson: string; createdBy: string; createdAtMillis: number; synced: number;
   }>('SELECT * FROM documents WHERE businessId = ? ORDER BY createdAtMillis, id', [bid])).map((d) => ({
-    id: d.id, businessId: d.businessId, branchId: d.branchId, docType: d.docType, epochDay: d.entryEpochDay, number: d.number, partyId: d.partyId,
+    id: d.id, businessId: d.businessId, branchId: d.branchId, divisionId: d.divisionId, docType: d.docType, epochDay: d.entryEpochDay, number: d.number, partyId: d.partyId,
     journalEntryId: d.journalEntryId, refId: d.refId, body: JSON.parse(d.bodyJson), createdBy: d.createdBy, createdAtMillis: d.createdAtMillis, synced: !!d.synced,
   }));
   const records = (await db.all<{

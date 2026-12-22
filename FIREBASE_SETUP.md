@@ -58,6 +58,12 @@ password-reset email text.
 The rules live in [`firestore.rules`](firestore.rules) and the indexes in
 [`firestore.indexes.json`](firestore.indexes.json). Deploying them is free.
 
+> **Divisions (2026-12-22):** the rules now require `divisionId` on every journal entry and document, enforce
+> each member's `divisions` on both reads and writes, and keep a product's or order's division permanent.
+> The new indexes are (divisionId, syncedAt) and (divisionId, type, syncedAt) on journal entries, and
+> (divisionId, syncedAt) on documents. **Deploy both again** after updating the app:
+> `firebase deploy --only firestore:rules,firestore:indexes --project new-exchange-house`.
+
 ```bash
 # One-time: the Firebase CLI is free. Either install globally…
 npm install -g firebase-tools
@@ -75,6 +81,17 @@ firebase deploy --only firestore:rules,firestore:indexes
 
 > Never replace these rules with `allow read, write: if true`. That would expose every
 > customer, supplier and financial record to anyone on the internet.
+
+## 5b. One-time business setup (single business)
+
+The app manages **only New Exchange House**. After deploying the rules:
+1. The owner registers in the app (or signs in) → the app shows **"Set up New Exchange House"** → tap it once.
+2. From then on the owner goes straight to the dashboard after login; there is no business-creation step.
+3. Staff create an account (name, email, mobile, password). They join automatically as **Sales**. The owner
+   changes their role or divisions, or deactivates them, in **More → Team**.
+
+⚠️ The first account that completes the setup becomes the owner, so do step 1 yourself right after deploying.
+After setup, the rules refuse any further business creation.
 
 ## 6. React Native notes: Crashlytics, App Check, Cloud Messaging
 
@@ -159,8 +176,11 @@ Spark has no Cloud Functions, so there is no server that you control to run busi
    finance roles; sales and inventory staff can read only the journal entry types their job needs.
 6. **Stock and dues are computed on phones.** Two phones offline can both sell the last unit; stock then shows
    negative and an alert appears. There is no server to reject the second sale.
-7. **Invite codes are bearer secrets** (10 random characters, about 49 bits, valid for 7 days, single use).
-   Share them privately.
+7. **Login by name reveals the email for an exact full name.** The Spark plan has no server, so a full name is
+   matched to its email by a Firestore lookup.
+   - Anyone who types a person's exact full name can learn that person's login email, but never the password.
+   - Entries cannot be listed or browsed, and an account can register only its own name and email.
+   - Signing in with the email avoids this entirely.
 
 **Mitigations in place:** append-only financial collections (and App Check once it is added),
 per-role write permissions, strict field allow-lists, server timestamps, and keeping the full

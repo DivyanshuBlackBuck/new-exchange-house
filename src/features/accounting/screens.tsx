@@ -1,20 +1,21 @@
 import React, { useState } from 'react';
-import { Image, View } from 'react-native';
-import { Appbar, Button, Dialog, FAB, IconButton, Portal, Text } from 'react-native-paper';
+import { Image, StyleSheet, View } from 'react-native';
+import { Button, Dialog, Icon, IconButton, Portal, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Banner, Card, ChipTabs, DateField, KV, ListCard, ListRow, MethodChips, NoAccess, PaymentsEditor, PickerDialog, RangeFilter, Screen, SelectField,
-  StatusChip, money0, rangeOf, rowsToPayments, useFmt, useSnack, type PaymentRow, type RangePreset,
+  Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, KV, ListCard, ListRow, MethodChips, NoAccess, PaymentsEditor, PickerDialog, RangeFilter, Screen, SelectField, StatusChip, money0, rangeOf, rowsToPayments, useFmt, useSnack, type PaymentRow, type RangePreset, Fab, HeaderButton,
 } from '@/components/kit';
 import { EmptyState, ErrorBanner, Field, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
-import { useBiz, useOperationId } from '@/hooks/useBiz';
+import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
+import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository, getLedgerRepository } from '@/repositories';
-import { ACCOUNTS, MONEY_ACCOUNTS, PAYMENT_METHODS, type AccountKey, type PaymentMethod } from '@/features/accounting/ledger';
+import { ACCOUNTS, MONEY_ACCOUNTS, PAYMENT_METHODS, type AccountKey, type Division, type PaymentMethod } from '@/features/accounting/ledger';
 import { balanceSheet, profitAndLoss, trialBalance } from '@/features/accounting/calculator';
 import { EXPENSE_CATEGORIES } from '@/features/documents/types';
-import { ownerFunds, recordExpense, transferMoney } from '@/features/workflows/money';
+import { ownerFunds, recordExpense, recordSharedExpense, transferMoney } from '@/features/workflows/money';
+import { AllocationError, allocateShared, type AllocationMode } from '@/features/accounting/postingRules';
 import { saveExpenseCategory } from '@/features/workflows/catalog';
 import { reverseEntry } from '@/features/workflows/documents';
 import { pickPhoto, printHtml, shareCsv, sharePdf } from '@/services/files';
@@ -23,7 +24,10 @@ import { AppError } from '@/types/models';
 import { todayEpochDay } from '@/utils/dates';
 import { csvMoney } from '@/utils/csv';
 import { add, runningTotals, sub, sumBy, type Paise } from '@/utils/money';
-import { space, useAppTheme } from '@/theme/theme';
+import { radius, space, useAppTheme } from '@/theme/theme';
+import { CountUp, PressableScale } from '@/components/motion';
+import { DonutChart, SplitMeter } from '@/components/charts';
+import { formatCompact } from '@/utils/money';
 
 /** Translated name of an expense category code (built-in) or the business's own name for it. */
 export function useCategoryName() {
@@ -40,30 +44,48 @@ export const accountLabel = (k: AccountKey) => `account_${k}` as const;
 
 export function ExpensesScreen() {
   const { t } = useTranslation();
+  const theme = useAppTheme();
   const f = useFmt();
   const biz = useBiz();
   const cat = useCategoryName();
   const [preset, setPreset] = useState<RangePreset>('month');
   const [range, setRange] = useState(rangeOf('month'));
-  const { data } = useLive(async () => (await getBusinessRepository()).lines(biz.bid, { accounts: [ACCOUNTS.OPERATING_EXPENSES.code], range }), [biz.bid, range]);
+  const { data } = useLive(async () => (await getBusinessRepository()).lines(biz.bid, { accounts: [ACCOUNTS.OPERATING_EXPENSES.code], range, division: biz.division }), [biz.bid, range, biz.division]);
   if (!biz.can('manage_expenses')) return <NoAccess />;
   const rows = (data ?? []).filter((l) => l.entryType === 'expense').reverse();
   const net = sumBy(data ?? [], (l) => sub(l.debitPaise, l.creditPaise));
   const byCat = new Map<string, Paise>();
   for (const l of data ?? []) byCat.set(l.tag ?? 'misc', add(byCat.get(l.tag ?? 'misc') ?? 0, sub(l.debitPaise, l.creditPaise)));
+  const cats = [...byCat.entries()].filter(([, v]) => v > 0).sort((x, y) => y[1] - x[1]);
   return (
     <Screen title={t('expenses_title')}
-      actions={<Appbar.Action icon="chart-pie" onPress={() => router.push({ pathname: '/report', params: { type: 'expenses' } })} accessibilityLabel={t('report_expenses')} />}
-      fab={<FAB icon="plus" label={t('action_add_expense')} style={{ position: 'absolute', right: space.lg, bottom: space.lg }} onPress={() => router.push('/expense-new')} />}>
+      actions={<HeaderButton icon="chart-pie" onPress={() => router.push({ pathname: '/report', params: { type: 'expenses' } })} label={t('report_expenses')} />}
+      fab={<Fab icon="plus" label={t('action_add_expense')} onPress={() => router.push('/expense-new')} />}>
+      <DivisionBar />
       <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
-      <Card>
-        <KV label={t('label_total_expenses')} value={f.money(net)} bold />
-        {[...byCat.entries()].filter(([, v]) => v).sort((a, b) => b[1] - a[1]).map(([k, v]) => <KV key={k} label={cat(k)} value={f.money(v)} />)}
-      </Card>
-      <ListCard items={rows} keyOf={(l) => `${l.entryId}-${l.lineNo}`} empty={<EmptyState title={t('empty_expenses')} body={t('empty_expenses_body')} icon="cash-minus" />}
+      {net ? (
+        <Card title={t('label_total_expenses')}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <DonutChart size={120} thickness={14} description={t('label_total_expenses')}
+              slices={cats.slice(0, 5).map(([k, v], i) => ({ key: k, label: cat(k), value: Math.max(0, v), color: theme.ext.chart[i % theme.ext.chart.length] }))}
+              center={<View style={{ alignItems: 'center' }}><Text variant="titleSmall" style={{ fontWeight: '800' }}>{formatCompact(net)}</Text><Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>{t('label_total')}</Text></View>} />
+            <View style={{ flex: 1, marginLeft: space.lg, gap: space.sm }}>
+              {cats.slice(0, 5).map(([k, v], i) => (
+                <View key={k} style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <View style={{ width: 8, height: 8, borderRadius: 3, backgroundColor: theme.ext.chart[i % theme.ext.chart.length], marginRight: 8 }} />
+                  <Text variant="bodySmall" numberOfLines={1} style={{ flex: 1 }}>{cat(k)}</Text>
+                  <Text variant="labelLarge" style={{ fontWeight: '700', fontVariant: ['tabular-nums'] }}>{formatCompact(v)}</Text>
+                </View>
+              ))}
+            </View>
+          </View>
+        </Card>
+      ) : null}
+      <ListCard items={rows} keyOf={(l) => `${l.entryId}-${l.lineNo}`} empty={<EmptyState title={t('empty_expenses')} body={t('empty_expenses_body')} icon="wallet-outline" />}
         render={(l) => (
-          <ListRow icon="cash-minus" title={cat(l.tag)} subtitle={`${f.day(l.entryEpochDay)}${l.narration ? ` · ${l.narration}` : ''}`} right={f.money(l.debitPaise)} strike={!!l.reversed}
-            onPress={() => router.push({ pathname: '/entry/[id]', params: { id: l.entryId } })} />
+          <ListRow icon="cash-minus" iconTone="negative" title={cat(l.tag)} subtitle={`${f.day(l.entryEpochDay)}${l.narration ? ` · ${l.narration}` : ''}`} right={f.money(l.debitPaise)} strike={!!l.reversed}
+            onPress={() => router.push({ pathname: '/entry/[id]', params: { id: l.entryId } })}
+            below={!biz.division ? <DivisionChip division={(l.divisionId as Division | null) ?? null} /> : undefined} />
         )} />
     </Screen>
   );
@@ -71,11 +93,17 @@ export function ExpensesScreen() {
 
 export function ExpenseNewScreen() {
   const { t } = useTranslation();
+  const f = useFmt();
   const biz = useBiz();
   const et = useErrorText();
   const theme = useAppTheme();
   const op = useOperationId();
   const cat = useCategoryName();
+  const tx = useTxDivision();
+  /** NEW / OLD = that division's own expense; SHARED = one bill split between both (recorded once). */
+  const [scope, setScope] = useState<Division | 'SHARED' | null>(null);
+  const [mode, setMode] = useState<AllocationMode>('equal');
+  const [split, setSplit] = useState({ NEW: '50', OLD: '50' });
   const [code, setCode] = useState<string>('rent');
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState<PaymentMethod>('cash');
@@ -89,17 +117,57 @@ export function ExpenseNewScreen() {
   const { data } = useLive(async () => (await getBusinessRepository()).listRecords(biz.bid, 'expense_category', { activeOnly: true }), [biz.bid]);
   if (!biz.can('manage_expenses')) return <NoAccess />;
   const amt = money0(amount);
+  const where = scope ?? tx.division;
+  const shared = where === 'SHARED';
+  const splitValue = mode === 'percent' ? { NEW: Math.round(Number(split.NEW) * 100), OLD: Math.round(Number(split.OLD) * 100) }
+    : mode === 'fixed' ? { NEW: money0(split.NEW) ?? -1, OLD: money0(split.OLD) ?? -1 } : undefined;
+  let allocation: Record<Division, Paise> | null = null;
+  let allocError = false;
+  if (shared && amt) {
+    try { allocation = allocateShared(amt, mode, splitValue); } catch (e) { if (e instanceof AllocationError) allocError = true; else throw e; }
+  }
+  const valid = !!amt && !!where && (!shared || !!allocation);
   const save = async () => {
-    if (!amt || saving) return;
+    if (!valid || !amt || !where || saving) return;
     setSaving(true);
-    const r = await recordExpense(await biz.ctx(), { opId: op.id, date, categoryCode: code, amountPaise: amt, method, payee, note });
+    const base = { opId: op.id, date, categoryCode: code, amountPaise: amt, method, payee, note };
+    const r = where === 'SHARED'
+      ? await recordSharedExpense(await biz.ctx(null), { ...base, mode, value: splitValue })
+      : await recordExpense(await biz.ctx(where), base);
     if (r.ok && receipt) await (await getBusinessRepository()).addFile(biz.bid, 'entry', r.value.id, receipt);
     setSaving(false);
     if (r.ok) router.back(); else { op.renew(); setErr(r.error); }
   };
   const cats = [...EXPENSE_CATEGORIES.map((c) => ({ key: c, title: t(`expcat_${c}`) })), ...(data ?? []).map((c) => ({ key: c.data.code, title: c.data.name }))];
   return (
-    <Screen title={t('action_add_expense')} footer={<PrimaryButton onPress={save} loading={saving} disabled={!amt}>{t('action_save')}</PrimaryButton>}>
+    <Screen title={t('action_add_expense')} footer={<PrimaryButton onPress={save} loading={saving} disabled={!valid}>{t('action_save')}</PrimaryButton>}>
+      {biz.both ? (
+        <Card title={where ? t('division_saving_to') : t('division_choose')}>
+          <ChipTabs value={where ?? ''} onChange={(v) => setScope(v as Division | 'SHARED')}
+            options={[...tx.allowed.map((d) => ({ value: d, label: t(`division_${d}`) })), { value: 'SHARED', label: t('division_SHARED'), icon: 'call-split' }]} />
+          {shared ? (
+            <>
+              <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: space.xs }}>{t('shared_expense_note')}</Text>
+              <ChipTabs value={mode} onChange={setMode} options={[
+                { value: 'equal', label: t('alloc_equal') }, { value: 'percent', label: t('alloc_percent') }, { value: 'fixed', label: t('alloc_fixed') },
+              ]} />
+              {mode !== 'equal' ? (
+                <View style={{ flexDirection: 'row', gap: space.sm }}>
+                  {(['NEW', 'OLD'] as const).map((d) => mode === 'percent'
+                    ? <Field key={d} style={{ flex: 1 }} label={`${t(`division_${d}`)} %`} value={split[d]} keyboardType="decimal-pad" onChangeText={(v) => setSplit({ ...split, [d]: v })} />
+                    : <MoneyField key={d} style={{ flex: 1 }} label={t(`division_${d}`)} value={split[d]} onChangeText={(v) => setSplit({ ...split, [d]: v })} />)}
+                </View>
+              ) : null}
+              {allocation ? (
+                <>
+                  <KV label={t('division_NEW')} value={f.money(allocation.NEW)} />
+                  <KV label={t('division_OLD')} value={f.money(allocation.OLD)} />
+                </>
+              ) : allocError ? <Text variant="bodySmall" style={{ color: theme.colors.error }}>{t(mode === 'percent' ? 'alloc_percent_error' : 'alloc_fixed_error')}</Text> : null}
+            </>
+          ) : null}
+        </Card>
+      ) : <DivisionPicker {...tx.picker} locked />}
       <ErrorBanner message={et(err)} />
       <SelectField label={t('field_category')} value={cat(code)} onPress={() => setPick(true)} />
       <MoneyField label={t('field_amount')} value={amount} onChangeText={setAmount} errorText={amount && amt === null ? t('error_invalid_amount') : undefined} />
@@ -143,12 +211,13 @@ export function MoneyScreen() {
   const [err, setErr] = useState<AppError | null>(null);
   const [saving, setSaving] = useState(false);
   const [snack, show] = useSnack();
-  if (!biz.can('manage_accounting')) return <NoAccess />;
+  if (!biz.can('manage_accounting') || !biz.both) return <NoAccess />;
   const save = async () => {
     if (saving) return;
     setSaving(true);
     setErr(null);
-    const ctx = await biz.ctx();
+    // Transfers, capital and drawings move the business's pooled money (SHARED, not a division).
+    const ctx = await biz.ctx(null);
     const r = mode === 'transfer'
       ? await transferMoney(ctx, { opId: op.id, date, from, to, amountPaise: money0(amount) ?? -1, note })
       : await ownerFunds(ctx, { opId: op.id, date, kind: mode, payments: rowsToPayments(rows) ?? [], note });
@@ -163,6 +232,7 @@ export function MoneyScreen() {
         { value: 'drawings', label: t('money_drawings'), icon: 'bank-minus' },
       ]} />
       <Banner icon="information-outline" text={t(`money_${mode}_note`)} />
+      <DivisionChip division="SHARED" />
       <ErrorBanner message={et(err)} />
       {mode === 'transfer' ? (
         <>
@@ -182,31 +252,52 @@ export function MoneyScreen() {
 
 export function AccountingScreen() {
   const { t } = useTranslation();
+  const theme = useAppTheme();
   const f = useFmt();
   const biz = useBiz();
-  const { data } = useLive(async () => (await getLedgerRepository()).nets(biz.bid, null, todayEpochDay(), null), [biz.bid]);
+  const { data } = useLive(async () => (await getLedgerRepository()).nets(biz.bid, null, todayEpochDay(), null, biz.division), [biz.bid, biz.division]);
   if (!biz.can('manage_accounting') && !biz.can('view_financial_summary')) return <NoAccess />;
   const tb = data ? trialBalance(data) : null;
   const money = (k: AccountKey) => (data ?? []).filter((n) => n.account === k).reduce((s, n) => s + n.net, 0);
-  const item = (icon: string, title: string, path: string, params?: Record<string, string>, sub2?: string) => (
-    <ListRow icon={icon} title={title} subtitle={sub2} onPress={() => router.push({ pathname: path as never, params })} />
-  );
+  const books = MONEY_ACCOUNTS.map((k, i) => ({ k, v: money(k), icon: k === 'CASH' ? 'cash' : k === 'BANK' ? 'bank-outline' : 'cellphone',
+    color: [theme.ext.success, theme.ext.chart[0], theme.ext.chart[4]][i % 3] }));
+  const total = books.reduce((n, b) => n + b.v, 0);
+  const links = [
+    { icon: 'book-open-page-variant-outline', title: t('daybook_title'), sub: t('daybook_sub'), path: '/daybook', tone: 'info' as const },
+    { icon: 'chart-line', title: t('pnl_title'), sub: t('pnl_sub'), path: '/profit-loss', tone: 'positive' as const },
+    { icon: 'scale-balance', title: t('trial_balance_title'), sub: t('trial_balance_sub'), path: '/trial-balance', tone: 'accent' as const },
+    { icon: 'file-table-outline', title: t('balance_sheet_title'), sub: t('balance_sheet_sub'), path: '/balance-sheet', tone: 'neutral' as const },
+    ...(biz.both ? [{ icon: 'bank-transfer', title: t('money_title'), sub: t('money_menu_sub'), path: '/money', tone: 'warning' as const }] : []),
+    { icon: 'wallet-outline', title: t('expenses_title'), sub: t('more_expenses_sub'), path: '/expenses', tone: 'negative' as const },
+  ];
   return (
     <Screen title={t('accounting_title')}>
+      <DivisionBar note />
+      <Card>
+        <Text variant="labelMedium" style={{ color: theme.colors.onSurfaceVariant }}>{t('metric_total_money')}</Text>
+        <CountUp value={total} format={f.money} variant="headlineMedium" style={{ fontWeight: '800', color: total < 0 ? theme.colors.error : theme.colors.onSurface }} />
+        <View style={{ marginTop: space.md }}>
+          <SplitMeter height={10} parts={books.map((b) => ({ key: b.k, value: Math.max(0, b.v), color: b.color }))} />
+        </View>
+        <View style={{ flexDirection: 'row', gap: space.sm, marginTop: space.md }}>
+          {books.map((b) => (
+            <PressableScale key={b.k} onPress={() => router.push({ pathname: '/account-book', params: { account: b.k } })} scaleTo={0.96}
+              style={{ flex: 1, padding: space.md, borderRadius: radius.sm + 2, backgroundColor: b.color + '12' }}>
+              <Icon source={b.icon} size={18} color={b.color} />
+              <Text variant="labelMedium" style={{ color: theme.colors.onSurfaceVariant, marginTop: space.xs }}>{t(`book_${b.k}`)}</Text>
+              <Text variant="titleSmall" numberOfLines={1} adjustsFontSizeToFit style={{ fontWeight: '800', fontVariant: ['tabular-nums'], color: b.v < 0 ? theme.colors.error : theme.colors.onSurface }}>{f.money(b.v)}</Text>
+            </PressableScale>
+          ))}
+        </View>
+      </Card>
       {tb ? <Banner icon={tb.balanced ? 'scale-balance' : 'alert'} tone={tb.balanced ? 'success' : 'warning'} text={tb.balanced ? t('books_balanced', { arg1: f.money(tb.totalDebit) }) : t('books_unbalanced')} /> : null}
       <Card flush>
-        {MONEY_ACCOUNTS.map((k) => (
-          <ListRow key={k} icon={k === 'CASH' ? 'cash' : k === 'BANK' ? 'bank-outline' : 'cellphone'} title={t(`book_${k}`)} right={f.money(money(k))}
-            onPress={() => router.push({ pathname: '/account-book', params: { account: k } })} />
+        {links.map((l, i) => (
+          <View key={l.path}>
+            {i > 0 ? <View style={{ height: StyleSheet.hairlineWidth, marginLeft: 68, backgroundColor: theme.colors.outlineVariant }} /> : null}
+            <ListRow icon={l.icon} iconTone={l.tone} title={l.title} subtitle={l.sub} onPress={() => router.push(l.path as never)} />
+          </View>
         ))}
-      </Card>
-      <Card flush>
-        {item('book-open-page-variant-outline', t('daybook_title'), '/daybook')}
-        {item('scale-balance', t('trial_balance_title'), '/trial-balance')}
-        {item('chart-line', t('pnl_title'), '/profit-loss')}
-        {item('file-table-outline', t('balance_sheet_title'), '/balance-sheet')}
-        {item('bank-transfer', t('money_title'), '/money', undefined, t('money_menu_sub'))}
-        {item('cash-minus', t('expenses_title'), '/expenses')}
       </Card>
     </Screen>
   );
@@ -219,17 +310,19 @@ export function DaybookScreen() {
   const biz = useBiz();
   const [preset, setPreset] = useState<RangePreset>('today');
   const [range, setRange] = useState(rangeOf('today'));
-  const { data } = useLive(async () => (await getBusinessRepository()).entries(biz.bid, range, null, biz.can('view_financial_summary') ? null : biz.uid), [biz.bid, range]);
+  const { data } = useLive(async () => (await getBusinessRepository()).entries(biz.bid, range, null, biz.can('view_financial_summary') ? null : biz.uid, biz.division), [biz.bid, range, biz.division]);
   const rows = data ?? [];
   const exportCsv = () => shareCsv('Daybook', [[t('field_date'), t('label_type'), t('field_notes'), t('field_amount'), t('label_status')],
     ...rows.map((e) => [f.day(e.entryEpochDay), t(`entry_${e.type}`), e.narration, csvMoney(e.amountPaise), e.reversed ? t('status_reversed') : ''])]);
   return (
-    <Screen title={t('daybook_title')} actions={<Appbar.Action icon="file-delimited-outline" onPress={exportCsv} accessibilityLabel={t('action_export_csv')} />}>
+    <Screen title={t('daybook_title')} actions={<HeaderButton icon="file-delimited-outline" onPress={exportCsv} label={t('action_export_csv')} />}>
+      <DivisionBar />
       <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
       <ListCard items={rows} keyOf={(e) => e.id} empty={<EmptyState title={t('daybook_empty')} body="" icon="book-open-outline" />}
         render={(e) => (
           <ListRow title={t(`entry_${e.type}`)} subtitle={`${f.day(e.entryEpochDay)}${e.narration ? ` · ${e.narration}` : ''}`} right={f.money(e.amountPaise)}
-            strike={!!e.reversed} rightSub={e.reversed ? t('status_reversed') : undefined} onPress={() => router.push({ pathname: '/entry/[id]', params: { id: e.id } })} />
+            strike={!!e.reversed} rightSub={e.reversed ? t('status_reversed') : undefined} onPress={() => router.push({ pathname: '/entry/[id]', params: { id: e.id } })}
+            below={!biz.division ? <DivisionChip division={(e.divisionId as Division | null) ?? null} /> : undefined} />
         )} />
     </Screen>
   );
@@ -247,12 +340,12 @@ export function AccountBookScreen() {
     const repo = await getBusinessRepository();
     const code = ACCOUNTS[account].code;
     const [before, lines] = await Promise.all([
-      repo.accountTotals(biz.bid, range.start - 1),
-      repo.lines(biz.bid, { accounts: [code], range }),
+      repo.accountTotals(biz.bid, range.start - 1, null, biz.division),
+      repo.lines(biz.bid, { accounts: [code], range, division: biz.division }),
     ]);
     const o = before.find((r) => r.accountCode === code);
     return { opening: o ? o.debitPaise - o.creditPaise : 0, lines };
-  }, [biz.bid, account, range]);
+  }, [biz.bid, account, range, biz.division]);
   if (!biz.can('view_financial_summary')) return <NoAccess />;
   const lines = data?.lines ?? [];
   const balancesAfter = runningTotals(data?.opening ?? 0, lines.map((l) => sub(l.debitPaise, l.creditPaise)));
@@ -263,9 +356,10 @@ export function AccountBookScreen() {
   const body = rows.map((r) => [f.day(r.entryEpochDay), t(`entry_${r.entryType}`), r.narration, r.debitPaise ? csvMoney(r.debitPaise) : '', r.creditPaise ? csvMoney(r.creditPaise) : '', csvMoney(r.balance)]);
   return (
     <Screen title={t(`book_${account}`)} actions={<>
-      <Appbar.Action icon="file-delimited-outline" onPress={() => shareCsv(t(`book_${account}`), [header, ...body])} accessibilityLabel={t('action_export_csv')} />
-      <Appbar.Action icon="file-pdf-box" onPress={() => sharePdf(t(`book_${account}`), reportHtml(biz.business, t(`book_${account}`), `${f.day(range.start)} – ${f.day(range.end)}`, header.map((label, i) => ({ label, right: i >= 3 })), body, null, t))} accessibilityLabel={t('action_export_pdf')} />
+      <HeaderButton icon="file-delimited-outline" onPress={() => shareCsv(t(`book_${account}`), [header, ...body])} label={t('action_export_csv')} />
+      <HeaderButton icon="file-pdf-box" onPress={() => sharePdf(t(`book_${account}`), reportHtml(biz.business, t(`book_${account}`), `${f.day(range.start)} – ${f.day(range.end)}`, header.map((label, i) => ({ label, right: i >= 3 })), body, null, t))} label={t('action_export_pdf')} />
     </>}>
+      <DivisionBar note />
       <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
       <Card>
         <KV label={t('label_opening_balance')} value={f.money(data?.opening ?? 0)} />
@@ -288,13 +382,14 @@ export function TrialBalanceScreen() {
   const f = useFmt();
   const biz = useBiz();
   const [day, setDay] = useState(todayEpochDay());
-  const { data } = useLive(async () => trialBalance(await (await getLedgerRepository()).nets(biz.bid, null, day, null)), [biz.bid, day]);
+  const { data } = useLive(async () => trialBalance(await (await getLedgerRepository()).nets(biz.bid, null, day, null, biz.division)), [biz.bid, day, biz.division]);
   if (!biz.can('view_financial_summary')) return <NoAccess />;
   const rows = (data?.rows ?? []).map((r) => [t(accountLabel(r.account)), r.debit ? csvMoney(r.debit) : '', r.credit ? csvMoney(r.credit) : '']);
   const cols = [{ label: t('label_account') }, { label: t('label_debit'), right: true }, { label: t('label_credit'), right: true }];
   return (
-    <Screen title={t('trial_balance_title')} actions={data ? <Appbar.Action icon="file-pdf-box" accessibilityLabel={t('action_export_pdf')}
+    <Screen title={t('trial_balance_title')} actions={data ? <HeaderButton icon="file-pdf-box" label={t('action_export_pdf')}
       onPress={() => sharePdf('Trial-balance', reportHtml(biz.business, t('trial_balance_title'), t('label_as_of', { arg1: f.day(day) }), cols, rows, ['', csvMoney(data.totalDebit), csvMoney(data.totalCredit)], t))} /> : null}>
+      <DivisionBar note />
       <DateField label={t('label_as_of_date')} value={day} onChange={setDay} />
       {data ? (
         <Card>
@@ -331,13 +426,13 @@ export function ProfitLossScreen() {
   const [range, setRange] = useState(rangeOf('month'));
   const { data } = useLive(async () => {
     const [nets, exp] = await Promise.all([
-      (await getLedgerRepository()).nets(biz.bid, range, null, null),
-      (await getBusinessRepository()).lines(biz.bid, { accounts: [ACCOUNTS.OPERATING_EXPENSES.code], range }),
+      (await getLedgerRepository()).nets(biz.bid, range, null, null, biz.division),
+      (await getBusinessRepository()).lines(biz.bid, { accounts: [ACCOUNTS.OPERATING_EXPENSES.code], range, division: biz.division }),
     ]);
     const byCat = new Map<string, Paise>();
     for (const l of exp) byCat.set(l.tag ?? 'misc', add(byCat.get(l.tag ?? 'misc') ?? 0, sub(l.debitPaise, l.creditPaise)));
     return { pnl: profitAndLoss(nets), byCat };
-  }, [biz.bid, range]);
+  }, [biz.bid, range, biz.division]);
   if (!biz.can('view_financial_summary')) return <NoAccess />;
   const p = data?.pnl;
   const lines: [string, Paise, boolean?][] = p ? [
@@ -348,8 +443,9 @@ export function ProfitLossScreen() {
     [t('pnl_net_profit'), p.netProfit, true],
   ] : [];
   return (
-    <Screen title={t('pnl_title')} actions={p ? <Appbar.Action icon="file-pdf-box" accessibilityLabel={t('action_export_pdf')}
+    <Screen title={t('pnl_title')} actions={p ? <HeaderButton icon="file-pdf-box" label={t('action_export_pdf')}
       onPress={() => sharePdf('Profit-and-loss', reportHtml(biz.business, t('pnl_title'), `${f.day(range.start)} – ${f.day(range.end)}`, [{ label: '' }, { label: t('field_amount'), right: true }], lines.map(([l, v]) => [l.trim(), csvMoney(v)]), null, t))} /> : null}>
+      <DivisionBar />
       <RangeFilter preset={preset} range={range} onChange={(pp, r) => { setPreset(pp); setRange(r); }} />
       {p ? <Card>{lines.map(([l, v, b], i) => <KV key={i} label={l} value={f.money(v)} bold={b} tone={b ? (v < 0 ? 'negative' : 'positive') : undefined} />)}</Card> : <LoadingView />}
       <Banner icon="information-outline" text={t('pnl_note')} />
@@ -362,11 +458,12 @@ export function BalanceSheetScreen() {
   const f = useFmt();
   const biz = useBiz();
   const [day, setDay] = useState(todayEpochDay());
-  const { data } = useLive(async () => balanceSheet(await (await getLedgerRepository()).nets(biz.bid, null, day, null)), [biz.bid, day]);
+  const { data } = useLive(async () => balanceSheet(await (await getLedgerRepository()).nets(biz.bid, null, day, null, biz.division)), [biz.bid, day, biz.division]);
   if (!biz.can('view_financial_summary')) return <NoAccess />;
   const b = data;
   return (
     <Screen title={t('balance_sheet_title')}>
+      <DivisionBar note />
       <DateField label={t('label_as_of_date')} value={day} onChange={setDay} />
       {b ? (
         <>
@@ -430,10 +527,11 @@ export function EntryScreen() {
     lines: e.lines.filter((l) => MONEY_ACCOUNTS.includes(l.account)).map((l) => ({ label: t(accountLabel(l.account)), amount: l.debit || l.credit })), note: e.narration,
   }, t, i18n.language);
   return (
-    <Screen title={t(`entry_${e.type}`)} subtitle={f.day(e.date)} actions={<Appbar.Action icon="printer-outline" onPress={() => printHtml(voucher())} accessibilityLabel={t('action_print')} />}>
+    <Screen title={t(`entry_${e.type}`)} subtitle={f.day(e.date)} actions={<HeaderButton icon="printer-outline" onPress={() => printHtml(voucher())} label={t('action_print')} />}>
       <ErrorBanner message={et(err)} />
       {e.reversedBy ? <Banner icon="undo-variant" tone="warning" text={t('entry_is_reversed')} /> : null}
       <Card>
+        <DivisionChip division={e.division} />
         <KV label={t('field_amount')} value={f.money(e.amount)} bold />
         {e.narration ? <KV label={t('field_notes')} value={e.narration} /> : null}
         {party ? <KV label={t('label_party')} value={data.parties.get(party) ?? '—'} /> : null}
@@ -442,7 +540,7 @@ export function EntryScreen() {
       <Card title={t('label_ledger_lines')}>
         {e.lines.map((l, i) => (
           <View key={i} style={{ flexDirection: 'row', paddingVertical: 3 }}>
-            <Text style={{ flex: 2 }}>{t(accountLabel(l.account))}{l.partyId ? ` · ${data.parties.get(l.partyId) ?? ''}` : ''}</Text>
+            <Text style={{ flex: 2 }}>{t(accountLabel(l.account))}{l.partyId ? ` · ${data.parties.get(l.partyId) ?? ''}` : ''}{l.division && l.division !== e.division ? ` · ${t(`division_${l.division}`)}` : ''}</Text>
             <Text style={{ flex: 1, textAlign: 'right' }}>{l.debit ? f.money(l.debit) : ''}</Text>
             <Text style={{ flex: 1, textAlign: 'right' }}>{l.credit ? f.money(l.credit) : ''}</Text>
           </View>

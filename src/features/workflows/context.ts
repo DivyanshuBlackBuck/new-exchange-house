@@ -1,5 +1,5 @@
 import { PostingError, type EntryMeta, type Payment } from '@/features/accounting/postingRules';
-import { UnbalancedEntryError, isPaymentMethod } from '@/features/accounting/ledger';
+import { type Division, type DivisionScope, UnbalancedEntryError, isPaymentMethod } from '@/features/accounting/ledger';
 import { PricingError } from '@/features/sales/pricing';
 import { StockError } from '@/features/inventory/stock';
 import type { BusinessRepository } from '@/repositories/businessRepository';
@@ -19,6 +19,13 @@ export interface Ctx {
   invoicePrefix: string;
   /** Default low-stock threshold of the business. */
   lowStockThreshold: number;
+  /**
+   * Division chosen for NEW transactions (the division switcher). null in the Combined view: forms
+   * then make the user pick a division explicitly — nothing is ever assigned silently.
+   */
+  division: Division | null;
+  /** Divisions this user may work in (the owner: both). Enforced here and by firestore.rules. */
+  divisions: Division[];
   now?: () => number;
 }
 
@@ -29,9 +36,26 @@ export class Invalid extends Error {
 export const deny = () => new AppError('permission_denied');
 
 export const nowOf = (ctx: Ctx) => (ctx.now ?? Date.now)();
-export const metaOf = (ctx: Ctx, id: string, date: EpochDay, sourceId: string | null, narration = ''): EntryMeta => ({
-  id, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, date, createdBy: ctx.uid, createdAtMillis: nowOf(ctx), sourceId, narration,
+export const metaOf = (ctx: Ctx, id: string, date: EpochDay, sourceId: string | null, narration: string, division: DivisionScope): EntryMeta => ({
+  id, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, date, createdBy: ctx.uid, createdAtMillis: nowOf(ctx), sourceId, narration,
 });
+
+/** The division a new transaction is recorded in: chosen explicitly and allowed for this user. */
+export function txDivision(ctx: Ctx): Division {
+  if (!ctx.division) throw new Invalid('division', 'required');
+  assertDivision(ctx, ctx.division);
+  return ctx.division;
+}
+/** Work on an existing record of a division (return, payment, void…) needs access to that division. */
+export function assertDivision(ctx: Ctx, d: Division | null | undefined): Division {
+  if (!d) throw new Invalid('division', 'unclassified');
+  if (!ctx.divisions.includes(d)) throw deny();
+  return d;
+}
+/** Pooled business money (capital, transfers, shared expenses) is for staff with access to both divisions. */
+export function assertBothDivisions(ctx: Ctx) {
+  if (!(ctx.divisions.includes('NEW') && ctx.divisions.includes('OLD'))) throw deny();
+}
 
 export function checkDate(ctx: Ctx, date: EpochDay) {
   if (!Number.isSafeInteger(date)) throw new Invalid('date', 'invalid_format');

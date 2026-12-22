@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { View } from 'react-native';
-import { Button, Switch, Text } from 'react-native-paper';
+import { StyleSheet, View } from 'react-native';
+import { Button, Icon, Switch, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import Constants from 'expo-constants';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import { Banner, Card, KV, ListCard, ListRow, NoAccess, Screen, StatusChip, useFmt, useSnack } from '@/components/kit';
+import {
+  Avatar, Banner, Card, KV, ListCard, ListRow, NoAccess, Screen, useFmt, useSnack, ChipTabs, SummaryStrip, StatusChip,
+} from '@/components/kit';
+import { PressableScale, Rise } from '@/components/motion';
 import { ConfirmDialog, EmptyState, ErrorBanner, LoadingView } from '@/components/ui';
 import { useBiz } from '@/hooks/useBiz';
 import { useLive } from '@/hooks/useLive';
@@ -19,7 +22,7 @@ import { remindersEnabled, setReminders } from '@/services/notifications';
 import { useSyncStatus } from '@/services/sync/syncService';
 import { todayEpochDay } from '@/utils/dates';
 import { canPostEntry } from '@/types/roles';
-import { space, useAppTheme } from '@/theme/theme';
+import { elevation, radius, space, useAppTheme } from '@/theme/theme';
 
 const alertIcon: Record<Alert['kind'], string> = {
   low_stock: 'package-down', out_of_stock: 'package-variant-remove', customer_overdue: 'account-clock-outline', supplier_due: 'truck-alert-outline',
@@ -58,26 +61,56 @@ export function AlertsScreen() {
   const [on, setOn] = useState<boolean | null>(null);
   const [snack, show] = useSnack();
   useEffect(() => { remindersEnabled(biz.uid).then(setOn); }, [biz.uid]);
+  const theme = useAppTheme();
+  const [sev, setSev] = useState<'all' | 'critical' | 'warning'>('all');
+  const list = (data ?? []).filter((a) => sev === 'all' || a.severity === sev);
+  const count = (k: 'critical' | 'warning') => (data ?? []).filter((a) => a.severity === k).length;
   return (
-    <Screen title={t('alerts_title')}>
+    <Screen title={t('alerts_title')} subtitle={data?.length ? t('alerts_count', { arg1: data.length }) : t('alerts_none')}>
+      <SummaryStrip items={[
+        { label: t('alert_sev_critical'), value: String(count('critical')), tone: count('critical') ? 'negative' : undefined },
+        { label: t('alert_sev_warning'), value: String(count('warning')), tone: count('warning') ? 'warning' : undefined },
+        { label: t('label_total'), value: String(data?.length ?? 0) },
+      ]} />
+      <ChipTabs value={sev} onChange={setSev} options={[
+        { value: 'all', label: t('filter_all') }, { value: 'critical', label: t('alert_sev_critical'), icon: 'alert-circle-outline' }, { value: 'warning', label: t('alert_sev_warning'), icon: 'alert-outline' },
+      ]} />
+      {!data ? <LoadingView /> : list.length === 0 ? <EmptyState title={t('alerts_empty')} body={t('alerts_empty_body')} icon="bell-check-outline" /> : (
+        <View style={{ gap: space.sm }}>
+          {list.map((a, i) => {
+            const c = a.severity === 'critical' ? theme.colors.error : a.severity === 'warning' ? theme.ext.warning : theme.colors.secondary;
+            return (
+              <Rise key={`${a.kind}-${a.targetId}`} order={Math.min(i, 8)}>
+                <PressableScale onPress={() => router.push(alertTarget(a))} scaleTo={0.98} hapticOnPress={false}
+                  style={{ flexDirection: 'row', alignItems: 'center', padding: space.md, borderRadius: radius.md, backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, overflow: 'hidden', ...elevation[1] }}>
+                  <View style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, backgroundColor: c }} />
+                  <View style={{ width: 40, height: 40, borderRadius: 13, backgroundColor: c + '1A', alignItems: 'center', justifyContent: 'center', marginLeft: space.xs }}>
+                    <Icon source={alertIcon[a.kind]} size={20} color={c} />
+                  </View>
+                  <View style={{ flex: 1, marginLeft: space.md }}>
+                    <Text variant="labelSmall" style={{ color: c, fontWeight: '800', textTransform: 'uppercase', letterSpacing: 0.6 }}>{t(`alert_kind_${a.kind}`)}</Text>
+                    <Text variant="bodyMedium" style={{ marginTop: 2 }}>{alertText(a, t, f.money, f.day)}</Text>
+                  </View>
+                  <Icon source="chevron-right" size={18} color={theme.colors.outline} />
+                </PressableScale>
+              </Rise>
+            );
+          })}
+        </View>
+      )}
       <Card>
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <View style={{ width: 40, height: 40, borderRadius: 13, backgroundColor: theme.ext.infoContainer, alignItems: 'center', justifyContent: 'center', marginRight: space.md }}>
+            <Icon source="bell-ring-outline" size={20} color={theme.colors.secondary} />
+          </View>
           <View style={{ flex: 1 }}>
-            <Text variant="titleSmall">{t('reminders_title')}</Text>
-            <Text variant="bodySmall">{t('reminders_body')}</Text>
+            <Text variant="titleSmall" style={{ fontWeight: '700' }}>{t('reminders_title')}</Text>
+            <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{t('reminders_body')}</Text>
           </View>
           <Switch value={!!on} onValueChange={async (v) => { const r = await setReminders(biz.uid, v); setOn(r); if (v && !r) show(t('reminders_denied')); }}
             accessibilityLabel={t('reminders_title')} />
         </View>
       </Card>
-      {!data ? <LoadingView /> : (
-        <ListCard items={data} keyOf={(a) => `${a.kind}-${a.targetId}`} empty={<EmptyState title={t('alerts_empty')} body={t('alerts_empty_body')} icon="bell-check-outline" />}
-          render={(a) => (
-            <ListRow icon={alertIcon[a.kind]} title={alertText(a, t, f.money, f.day)} subtitle={t(`alert_kind_${a.kind}`)}
-              tone={a.severity === 'critical' ? 'negative' : a.severity === 'warning' ? 'warning' : undefined} right=""
-              onPress={() => router.push(alertTarget(a))} />
-          )} />
-      )}
       {snack}
     </Screen>
   );
@@ -195,55 +228,92 @@ export function BackupScreen() {
   );
 }
 
-/** "More" tab: every module the user's role can open. */
+/**
+ * "More" tab — the module hub. A profile card on top, then grouped tiles (icon tile + label +
+ * one-line hint). Only modules the user's role can open are shown.
+ */
 export function MoreScreen() {
   const { t } = useTranslation();
   const theme = useAppTheme();
   const biz = useBiz();
   const { data: alerts } = useAlerts();
-  const item = (show: boolean, icon: string, title: string, path: string, sub?: string, params?: Record<string, string>) =>
-    show ? <ListRow key={path + (params ? JSON.stringify(params) : '')} icon={icon} title={title} subtitle={sub} onPress={() => router.push({ pathname: path as never, params })} /> : null;
-  const sections: [string, (React.ReactNode | null)[]][] = [
-    [t('more_daily'), [
-      item(true, 'bell-outline', t('alerts_title'), '/alerts', alerts?.length ? t('alerts_count', { arg1: alerts.length }) : t('alerts_none')),
-      item(biz.can('manage_sales') || biz.can('view_financial_summary'), 'receipt-text-outline', t('sales_history'), '/sales'),
-      item(biz.can('manage_orders'), 'truck-delivery-outline', t('orders_title'), '/orders'),
-      item(canPostEntry(biz.role, 'customer_receipt'), 'cash-plus', t('payment_title_receive'), '/payment', undefined, { mode: 'receive' }),
+  const name = biz.session.profile?.displayName || biz.session.user.displayName || biz.session.user.email;
+  type Tile = { show: boolean; icon: string; title: string; path: string; sub?: string; params?: Record<string, string>; badge?: number };
+  const tile = (show: boolean, icon: string, title: string, path: string, sub?: string, params?: Record<string, string>, badge?: number): Tile =>
+    ({ show, icon, title, path, sub, params, badge });
+  const sections: [string, string, Tile[]][] = [
+    [t('more_daily'), theme.ext.chart[0], [
+      tile(true, 'bell-outline', t('alerts_title'), '/alerts', alerts?.length ? t('alerts_count', { arg1: alerts.length }) : t('alerts_none'), undefined, alerts?.length),
+      tile(biz.can('manage_sales') || biz.can('view_financial_summary'), 'receipt-text-outline', t('sales_history'), '/sales', t('more_sales_sub')),
+      tile(biz.can('manage_orders'), 'truck-delivery-outline', t('orders_title'), '/orders', t('more_orders_sub')),
+      tile(canPostEntry(biz.role, 'customer_receipt'), 'cash-plus', t('payment_title_receive'), '/payment', t('more_receive_sub'), { mode: 'receive' }),
     ]],
-    [t('more_buying'), [
-      item(biz.can('manage_purchases'), 'cart-outline', t('purchases_title'), '/purchases'),
-      item(biz.can('manage_purchases'), 'recycle', t('action_buy_used'), '/second-hand-new'),
-      item(biz.can('manage_consignment') || biz.can('view_financial_summary'), 'handshake-outline', t('consignments_title'), '/consignments'),
-      item(canPostEntry(biz.role, 'supplier_payment'), 'cash-minus', t('payment_title_pay'), '/payment', undefined, { mode: 'pay' }),
+    [t('more_buying'), theme.ext.chart[1], [
+      tile(biz.can('manage_purchases'), 'cart-outline', t('purchases_title'), '/purchases', t('more_purchases_sub')),
+      tile(biz.can('manage_purchases') && biz.allowed.includes('OLD'), 'recycle', t('action_buy_used'), '/second-hand-new', t('more_used_sub')),
+      tile(biz.can('manage_consignment') || biz.can('view_financial_summary'), 'handshake-outline', t('consignments_title'), '/consignments', t('more_consignment_sub')),
+      tile(canPostEntry(biz.role, 'supplier_payment'), 'cash-minus', t('payment_title_pay'), '/payment', t('more_pay_sub'), { mode: 'pay' }),
     ]],
-    [t('more_money'), [
-      item(biz.can('manage_expenses'), 'cash-minus', t('expenses_title'), '/expenses'),
-      item(biz.can('manage_accounting') || biz.can('view_financial_summary'), 'book-open-variant', t('accounting_title'), '/accounting'),
-      item(biz.can('view_reports'), 'chart-box-outline', t('reports_title'), '/reports', t('reports_count', { arg1: REPORTS.length })),
+    [t('more_money'), theme.ext.chart[2], [
+      tile(biz.can('manage_expenses'), 'wallet-outline', t('expenses_title'), '/expenses', t('more_expenses_sub')),
+      tile(biz.can('manage_accounting') || biz.can('view_financial_summary'), 'book-open-variant', t('accounting_title'), '/accounting', t('more_accounting_sub')),
+      tile(biz.can('view_reports'), 'chart-box-outline', t('reports_title'), '/reports', t('reports_count', { arg1: REPORTS.length })),
     ]],
-    [t('more_admin'), [
-      item(biz.can('view_members'), 'account-group-outline', t('nav_team'), '/team'),
-      item(biz.can('view_audit_log'), 'shield-check-outline', t('audit_title'), '/audit'),
-      item(biz.can('manage_backup'), 'database-export-outline', t('backup_title'), '/backup'),
-      item(biz.can('manage_inventory'), 'shape-outline', t('categories_title'), '/categories'),
-      item(true, 'cog-outline', t('nav_settings'), '/settings'),
+    [t('more_admin'), theme.ext.chart[3], [
+      tile(biz.can('view_members'), 'account-group-outline', t('nav_team'), '/team', t('more_team_sub')),
+      tile(biz.can('view_audit_log'), 'shield-check-outline', t('audit_title'), '/audit', t('more_audit_sub')),
+      tile(biz.role === 'owner' && biz.both, 'call-split', t('classify_title'), '/classify', t('classify_menu_sub')),
+      tile(biz.can('manage_backup'), 'database-export-outline', t('backup_title'), '/backup', t('more_backup_sub')),
+      tile(biz.can('manage_inventory'), 'shape-outline', t('categories_title'), '/categories', t('more_categories_sub')),
+      tile(true, 'cog-outline', t('nav_settings'), '/settings', t('more_settings_sub')),
     ]],
   ];
   return (
     <Screen title={t('nav_more')} back={false}>
-      <Card>
-        <Text variant="titleMedium">{biz.business.name}</Text>
-        <View style={{ flexDirection: 'row', gap: space.sm, marginTop: space.xs }}>
-          <StatusChip label={t(`role_${biz.role}`)} />
-          <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{biz.session.user.email}</Text>
+      <PressableScale onPress={() => router.push('/settings')} scaleTo={0.98}
+        style={[moreStyles.profile, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[1]]}>
+        <Avatar name={name} size={52} />
+        <View style={{ flex: 1, marginLeft: space.md }}>
+          <Text variant="titleMedium" numberOfLines={1} style={{ fontWeight: '800', letterSpacing: -0.2 }}>{name}</Text>
+          <Text variant="bodySmall" numberOfLines={1} style={{ color: theme.colors.onSurfaceVariant }}>{biz.session.user.email}</Text>
+          <View style={{ flexDirection: 'row', gap: space.xs, marginTop: space.sm, flexWrap: 'wrap' }}>
+            <StatusChip label={t(`role_${biz.role}`)} tone="info" />
+            <StatusChip label={biz.both ? t('division_both') : t(`division_${biz.allowed[0]}`)} tone="neutral" />
+          </View>
         </View>
-      </Card>
-      {sections.map(([title, items]) => items.some(Boolean) ? (
-        <View key={title}>
-          <Text variant="titleSmall" style={{ marginTop: space.md, marginBottom: space.xs }}>{title}</Text>
-          <Card flush>{items}</Card>
-        </View>
-      ) : null)}
+        <Icon source="chevron-right" size={20} color={theme.colors.outline} />
+      </PressableScale>
+      {sections.map(([title, tint, tiles], si) => {
+        const shown = tiles.filter((x) => x.show);
+        if (!shown.length) return null;
+        return (
+          <Rise key={title} order={si}>
+            <Text variant="titleMedium" style={{ color: theme.colors.onBackground, fontWeight: '800', letterSpacing: -0.2, marginTop: space.md, marginBottom: space.sm }}>{title}</Text>
+            <View style={moreStyles.grid}>
+              {shown.map((x) => (
+                <PressableScale key={x.path + (x.params ? JSON.stringify(x.params) : '')} onPress={() => router.push({ pathname: x.path as never, params: x.params })} scaleTo={0.96}
+                  style={[moreStyles.tile, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[1]]}
+                  accessibilityLabel={x.title}>
+                  <View style={[moreStyles.tileIcon, { backgroundColor: tint + '1A' }]}>
+                    <Icon source={x.icon} size={22} color={tint} />
+                    {x.badge ? <View style={[moreStyles.badge, { backgroundColor: theme.colors.error }]}><Text style={{ color: '#FFFFFF', fontSize: 10, fontWeight: '800' }}>{x.badge > 9 ? '9+' : x.badge}</Text></View> : null}
+                  </View>
+                  <Text variant="titleSmall" numberOfLines={1} style={{ marginTop: space.md, fontWeight: '700' }}>{x.title}</Text>
+                  {x.sub ? <Text variant="bodySmall" numberOfLines={2} style={{ color: theme.colors.onSurfaceVariant, marginTop: 2 }}>{x.sub}</Text> : null}
+                </PressableScale>
+              ))}
+            </View>
+          </Rise>
+        );
+      })}
     </Screen>
   );
 }
+
+const moreStyles = StyleSheet.create({
+  profile: { flexDirection: 'row', alignItems: 'center', padding: space.lg, borderRadius: radius.lg },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: space.md },
+  tile: { width: '47.8%', borderRadius: radius.md + 2, padding: space.lg, minHeight: 128 },
+  tileIcon: { width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
+  badge: { position: 'absolute', top: -4, right: -6, minWidth: 18, height: 18, borderRadius: 9, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4 },
+});

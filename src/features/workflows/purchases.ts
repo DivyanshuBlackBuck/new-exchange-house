@@ -1,7 +1,7 @@
 import { type Payment, PostingRules } from '@/features/accounting/postingRules';
 import {
-  type BusinessRecord, type Condition, type DocItem, type PartyData, type ProductData, type PurchaseBody, type SecondHandBody,
-  CONDITIONS, MAX_DOC_ITEMS,
+  type BusinessRecord, type Condition, type DocItem, type PartyData, type ProductData, type PurchaseBody, type RefurbishmentBody, type SecondHandBody,
+  type SecondHandItem, CONDITIONS, ITEM_STATUSES, MAX_DOC_ITEMS, REPAIR_CATEGORIES, partyRoles,
 } from '@/features/documents/types';
 import { averageCost, taxOn } from '@/features/sales/pricing';
 import { MAIN_BRANCH_ID } from '@/types/models';
@@ -10,8 +10,8 @@ import type { EpochDay } from '@/utils/dates';
 import { newId } from '@/utils/ids';
 import { type Paise, add, allocate, mul, mulDivRound, sub, sumBy } from '@/utils/money';
 import { balances } from './balances';
-import { emptyParty, emptyProduct, nextRecord, validateParty, validateProduct } from './catalog';
-import { type Ctx, Invalid, checkDate, checkPayments, checkText, deny, metaOf, nowOf, paid, run } from './context';
+import { divisionOfProduct, emptyParty, emptyProduct, nextRecord, validateParty, validateProduct } from './catalog';
+import { type Ctx, Invalid, assertDivision, checkDate, checkPayments, checkText, deny, metaOf, nowOf, paid, run, txDivision } from './context';
 import { returnedQtyOf } from './documents';
 
 export interface PurchaseLine {
@@ -47,6 +47,7 @@ export function createPurchase(ctx: Ctx, p: {
 }) {
   return run(async () => {
     if (!can(ctx.role, 'manage_purchases') || !canCreateDoc(ctx.role, 'purchase') || !canPostEntry(ctx.role, 'purchase') || !canEditRecord(ctx.role, 'product')) throw deny();
+    const division = txDivision(ctx);
     checkDate(ctx, p.date);
     checkText('billNumber', p.billNumber, 40);
     checkText('notes', p.notes ?? '', 500);
@@ -66,10 +67,12 @@ export function createPurchase(ctx: Ctx, p: {
         const prod = await ctx.repo.getRecord<'product'>(l.productId);
         if (!prod || prod.kind !== 'product') throw new Invalid(`item:${i}`, 'required');
         if (prod.data.ownership === 'consignment') throw new Invalid(`item:${i}`, 'invalid_format');
+        // Stock is bought into its own division only.
+        if ((await divisionOfProduct(ctx, prod.id)) !== division) throw new Invalid(`item:${i}`, 'wrong_division');
         return { line: l, prod, isNew: false };
       }
       if (!l.newProduct) throw new Invalid(`item:${i}`, 'required');
-      const d: ProductData = { ...emptyProduct(), ...l.newProduct, name: l.newProduct.name.trim(), ownership: 'new' };
+      const d: ProductData = { ...emptyProduct(), ...l.newProduct, name: l.newProduct.name.trim(), ownership: division === 'NEW' ? 'new' : 'second_hand', division };
       validateProduct(d);
       return { line: l, prod: nextRecord(ctx, 'product', newId(), d, true, null), isNew: true };
     }));
@@ -91,7 +94,7 @@ export function createPurchase(ctx: Ctx, p: {
     if (total <= 0) throw new Invalid('items', 'required');
     if (paid(payments) > total) throw new Invalid('payments', 'exceeds_total');
     const docId = p.opId, entryId = `${p.opId}-je`;
-    const entry = PostingRules.purchase(metaOf(ctx, entryId, p.date, docId, `Purchase ${p.billNumber || ''} ${supplier.data.name}`.trim()), {
+    const entry = PostingRules.purchase(metaOf(ctx, entryId, p.date, docId, `Purchase ${p.billNumber || ''} ${supplier.data.name}`.trim(), division), {
       supplierId: supplier.id, goodsCost: goodsTotal, extraCosts: p.extraCostPaise, claimableTax: tax, payments,
       inventory: items.map((i) => ({ productId: i.productId, cost: i.costPaise })),
     });
@@ -102,7 +105,7 @@ export function createPurchase(ctx: Ctx, p: {
     await ctx.repo.commit({
       opId: p.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'purchase.create', records, entries: [entry],
       documents: [{
-        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'purchase', date: p.date, number: p.billNumber.trim() || null,
+        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'purchase', date: p.date, number: p.billNumber.trim() || null,
         partyId: supplier.id, journalEntryId: entryId, refId: null, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
       }],
       audit: { recordType: 'purchase', recordId: docId, after: { total, paid: paid(payments), supplier: supplier.data.name } },
@@ -123,6 +126,7 @@ export function createPurchaseReturn(ctx: Ctx, r: { opId: string; purchaseId: st
     const pur = await ctx.repo.getDocument<'purchase'>(r.purchaseId);
     if (!pur || pur.docType !== 'purchase') throw new Invalid('purchase', 'required');
     if (pur.voided) throw new Invalid('purchase', 'already_voided');
+    const division = assertDivision(ctx, pur.division);
     const before = await returnedQtyOf(ctx, pur.id, 'purchase_return');
     const items: DocItem[] = [];
     for (const l of r.lines.filter((x) => x.qty > 0)) {
@@ -138,13 +142,13 @@ export function createPurchaseReturn(ctx: Ctx, r: { opId: string; purchaseId: st
     const cost = sumBy(items, (i) => i.costPaise), tax = sumBy(items, (i) => i.taxPaise), total = add(cost, tax);
     if (paid(refunds) > total) throw new Invalid('refunds', 'exceeds_total');
     const docId = r.opId, entryId = `${r.opId}-je`;
-    const entry = PostingRules.purchaseReturn(metaOf(ctx, entryId, r.date, pur.id, `Return to supplier ${pur.number ?? ''}`.trim()), {
+    const entry = PostingRules.purchaseReturn(metaOf(ctx, entryId, r.date, pur.id, `Return to supplier ${pur.number ?? ''}`.trim(), division), {
       supplierId: pur.partyId ?? '', inventory: items.map((i) => ({ productId: i.productId, cost: i.costPaise })), tax, refunds,
     });
     await ctx.repo.commit({
       opId: r.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'purchase.return', entries: [entry],
       documents: [{
-        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'purchase_return', date: r.date, number: pur.number ? `${pur.number}-R` : null,
+        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'purchase_return', date: r.date, number: pur.number ? `${pur.number}-R` : null,
         partyId: pur.partyId, journalEntryId: entryId, refId: pur.id, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
         body: { purchaseId: pur.id, billNumber: pur.number ?? '', items, costPaise: cost, taxPaise: tax, totalPaise: total, refunds, reason: r.reason.trim() },
       }],
@@ -165,9 +169,15 @@ export function paySupplier(ctx: Ctx, p: { opId: string; supplierId: string; pay
     if (amount <= 0) throw new Invalid('amount', 'required');
     const s = await ctx.repo.getRecord<'party'>(p.supplierId);
     if (!s || s.kind !== 'party') throw new Invalid('party', 'required');
-    const due = await balances.supplierDue(ctx.repo, ctx.businessId, s.id);
+    // Paid from (and settles) the chosen division's balance only.
+    const division = txDivision(ctx);
+    if (p.billId) {
+      const bill = await ctx.repo.getDocument(p.billId);
+      if (bill && bill.division !== division) throw new Invalid('bill', 'wrong_division');
+    }
+    const due = await balances.supplierDue(ctx.repo, ctx.businessId, s.id, division);
     if (amount > due) throw new Invalid('amount', 'exceeds_due');
-    const e = PostingRules.supplierPayment(metaOf(ctx, p.opId, p.date, p.billId ?? null, p.note?.trim() || `Payment to ${s.data.name}`), s.id, payments, p.billId ?? null);
+    const e = PostingRules.supplierPayment(metaOf(ctx, p.opId, p.date, p.billId ?? null, p.note?.trim() || `Payment to ${s.data.name}`, division), s.id, payments, p.billId ?? null);
     await ctx.repo.commit({
       opId: p.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'payment.supplier', entries: [e],
       audit: { recordType: 'party', recordId: s.id, after: { amount, billId: p.billId ?? null } },
@@ -176,61 +186,164 @@ export function paySupplier(ctx: Ctx, p: { opId: string; supplierId: string; pay
   });
 }
 
+export interface SecondHandItemInput {
+  name: string; categoryId: string | null; condition: Condition; description: string;
+  /** Expected selling price. */
+  pricePaise: Paise; taxBps: number;
+  purchasePaise: Paise; repairPaise: Paise; transportPaise: Paise; loadingPaise: Paise; otherPaise: Paise;
+}
 export interface SecondHandInput {
   opId: string; date: EpochDay; number: string;
   sellerId: string | null; newSeller?: { name: string; phone: string; address: string } | null; sellerIdRef: string;
-  product: { name: string; categoryId: string | null; condition: Condition; description: string; pricePaise: Paise; taxBps: number };
-  purchasePaise: Paise; repairPaise: Paise; transportPaise: Paise; loadingPaise: Paise; otherPaise: Paise;
+  /** One or more items bought from this seller; each becomes its own unique stock item. */
+  items: SecondHandItemInput[];
   payments: Payment[]; notes?: string;
 }
 
+const itemCost = (i: SecondHandItemInput) => sumBy([i.purchasePaise, i.repairPaise, i.transportPaise, i.loadingPaise, i.otherPaise], (x) => x);
+
 /**
- * Buys a used item directly from a person. The item becomes SHOP-OWNED inventory at its full cost
- * (price + repair + transport + loading + other). Kept separate from consignment: the shop owns it.
+ * Buys used furniture from a person (OLD division only). Each item becomes a unique, SHOP-OWNED
+ * stock item at its full acquisition cost (price + repair + transport + loading + other).
+ * Separate from consignment: the shop owns these goods.
  */
 export function createSecondHandPurchase(ctx: Ctx, s: SecondHandInput) {
   return run(async () => {
     if (!can(ctx.role, 'manage_purchases') || !canCreateDoc(ctx.role, 'second_hand_purchase') || !canPostEntry(ctx.role, 'second_hand_purchase')
       || !canEditRecord(ctx.role, 'product')) throw deny();
+    const division = txDivision(ctx);
+    if (division !== 'OLD') throw new Invalid('division', 'wrong_division');
     checkDate(ctx, s.date);
     checkText('sellerIdRef', s.sellerIdRef, 40);
     checkText('notes', s.notes ?? '', 500);
-    if (!CONDITIONS.includes(s.product.condition)) throw new Invalid('condition', 'invalid_format');
-    const parts = [s.purchasePaise, s.repairPaise, s.transportPaise, s.loadingPaise, s.otherPaise];
-    if (parts.some((v) => !Number.isSafeInteger(v) || v < 0)) throw new Invalid('amount', 'negative');
-    if (s.purchasePaise <= 0) throw new Invalid('purchasePrice', 'required');
+    if (!s.items.length) throw new Invalid('items', 'required');
+    if (s.items.length > MAX_DOC_ITEMS) throw new Invalid('items', 'too_many_items');
+    for (const [n, i] of s.items.entries()) {
+      if (!CONDITIONS.includes(i.condition)) throw new Invalid(`item:${n}`, 'invalid_format');
+      const parts = [i.purchasePaise, i.repairPaise, i.transportPaise, i.loadingPaise, i.otherPaise, i.pricePaise];
+      if (parts.some((v) => !Number.isSafeInteger(v) || v < 0)) throw new Invalid(`item:${n}`, 'negative');
+      if (i.purchasePaise <= 0) throw new Invalid(`item:${n}`, 'required');
+    }
     const records: BusinessRecord[] = [];
     const seller = await resolveParty(ctx, 'seller', s.sellerId, s.newSeller, records);
     const payments = checkPayments(s.payments);
-    const totalCost = sumBy(parts, (x) => x);
-    if (paid(payments) > totalCost) throw new Invalid('payments', 'exceeds_total');
-    const productId = newId();
-    const pd: ProductData = {
-      ...emptyProduct(), name: s.product.name.trim(), categoryId: s.product.categoryId, condition: s.product.condition,
-      description: s.product.description.trim(), pricePaise: s.product.pricePaise, taxBps: s.product.taxBps, ownership: 'second_hand',
-      costPaise: totalCost, sourcePartyId: seller.id, unit: 'pcs',
-    };
-    validateProduct(pd);
-    records.push(nextRecord(ctx, 'product', productId, pd, true, null));
-    const docId = s.opId, entryId = `${s.opId}-je`;
-    const entry = PostingRules.secondHandPurchase(metaOf(ctx, entryId, s.date, docId, `Used item: ${pd.name}`), {
-      sellerId: seller.id, purchasePrice: s.purchasePaise, repairCost: s.repairPaise, transportCost: s.transportPaise, loadingCost: s.loadingPaise,
-      otherCost: s.otherPaise, payments, productId,
+    const products = s.items.map((i) => {
+      const pd: ProductData = {
+        ...emptyProduct(), name: i.name.trim(), categoryId: i.categoryId, condition: i.condition, description: i.description.trim(), pricePaise: i.pricePaise,
+        taxBps: i.taxBps, ownership: 'second_hand', costPaise: itemCost(i), sourcePartyId: seller.id, unit: 'pcs', division, itemStatus: 'purchased',
+      };
+      validateProduct(pd);
+      return nextRecord(ctx, 'product', newId(), pd, true, null);
     });
+    records.push(...products);
+    const totalCost = sumBy(s.items, itemCost);
+    if (paid(payments) > totalCost) throw new Invalid('payments', 'exceeds_total');
+    const docId = s.opId, entryId = `${s.opId}-je`;
+    const sum = (k: keyof SecondHandItemInput) => sumBy(s.items, (i) => i[k] as Paise);
+    const entry = PostingRules.secondHandPurchase(metaOf(ctx, entryId, s.date, docId, `Used items from ${seller.data.name}`, division), {
+      sellerId: seller.id, purchasePrice: sum('purchasePaise'), repairCost: sum('repairPaise'), transportCost: sum('transportPaise'),
+      loadingCost: sum('loadingPaise'), otherCost: sum('otherPaise'), payments,
+      inventory: products.map((p, n) => ({ productId: p.id, cost: itemCost(s.items[n]) })),
+    });
+    const items: SecondHandItem[] = products.map((p, n) => {
+      const i = s.items[n];
+      return { productId: p.id, productName: p.data.name, condition: i.condition, purchasePaise: i.purchasePaise, repairPaise: i.repairPaise,
+        transportPaise: i.transportPaise, loadingPaise: i.loadingPaise, otherPaise: i.otherPaise, totalCostPaise: itemCost(i), expectedPricePaise: i.pricePaise };
+    });
+    const first = items[0];
     const body: SecondHandBody = {
-      productId, productName: pd.name, sellerName: seller.data.name, sellerPhone: seller.data.phone, sellerAddress: seller.data.address,
-      sellerIdRef: s.sellerIdRef.trim(), condition: pd.condition, purchasePaise: s.purchasePaise, repairPaise: s.repairPaise,
-      transportPaise: s.transportPaise, loadingPaise: s.loadingPaise, otherPaise: s.otherPaise, totalCostPaise: totalCost,
-      expectedPricePaise: pd.pricePaise, payments, duePaise: sub(totalCost, paid(payments)), notes: (s.notes ?? '').trim(),
+      items, productId: first.productId, productName: items.length > 1 ? `${first.productName} +${items.length - 1}` : first.productName,
+      sellerName: seller.data.name, sellerPhone: seller.data.phone, sellerAddress: seller.data.address, sellerIdRef: s.sellerIdRef.trim(),
+      condition: first.condition, purchasePaise: sum('purchasePaise'), repairPaise: sum('repairPaise'), transportPaise: sum('transportPaise'),
+      loadingPaise: sum('loadingPaise'), otherPaise: sum('otherPaise'), totalCostPaise: totalCost, expectedPricePaise: sum('pricePaise'),
+      payments, duePaise: sub(totalCost, paid(payments)), notes: (s.notes ?? '').trim(),
     };
     await ctx.repo.commit({
       opId: s.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'second_hand.create', records, entries: [entry],
       documents: [{
-        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'second_hand_purchase', date: s.date, number: s.number,
+        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'second_hand_purchase', date: s.date, number: s.number,
         partyId: seller.id, journalEntryId: entryId, refId: null, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
       }],
-      audit: { recordType: 'second_hand_purchase', recordId: docId, after: { product: pd.name, cost: totalCost } },
+      audit: { recordType: 'second_hand_purchase', recordId: docId, after: { items: items.length, cost: totalCost, seller: seller.data.name } },
     });
-    return { id: docId, productId, totalCost };
+    return { id: docId, productIds: products.map((p) => p.id), productId: products[0].id, totalCost };
+  });
+}
+
+export interface RefurbishmentInput {
+  opId: string; date: EpochDay; productId: string; category: RefurbishmentBody['category']; details: string;
+  vendorId: string | null; newVendor?: { name: string; phone: string } | null;
+  repairPaise: Paise; polishPaise: Paise; materialPaise: Paise; transportPaise: Paise; otherPaise: Paise;
+  payments: Payment[];
+}
+
+/**
+ * Repair / polishing / material / transport for ONE used item after purchase. The cost is added
+ * to that item's cost (inventory), so it is counted once — in the item's profit when it sells —
+ * and never also as a shop expense. Only for unsold OLD-division items.
+ */
+export function recordRefurbishment(ctx: Ctx, r: RefurbishmentInput) {
+  return run(async () => {
+    if (!can(ctx.role, 'manage_purchases') || !canCreateDoc(ctx.role, 'refurbishment') || !canPostEntry(ctx.role, 'refurbishment') || !canEditRecord(ctx.role, 'product')) throw deny();
+    checkDate(ctx, r.date);
+    checkText('details', r.details, 300);
+    if (!(REPAIR_CATEGORIES as readonly string[]).includes(r.category)) throw new Invalid('category', 'invalid_format');
+    const p = await ctx.repo.getRecord<'product'>(r.productId);
+    if (!p || p.kind !== 'product') throw new Invalid('product', 'required');
+    const division = assertDivision(ctx, await divisionOfProduct(ctx, p.id));
+    if (division !== 'OLD' || p.data.ownership !== 'second_hand') throw new Invalid('product', 'wrong_division');
+    if ((await ctx.repo.stockOf(ctx.businessId, p.id)) <= 0) throw new Invalid('product', 'already_sold');
+    const costs = [r.repairPaise, r.polishPaise, r.materialPaise, r.transportPaise, r.otherPaise];
+    if (costs.some((v) => !Number.isSafeInteger(v) || v < 0)) throw new Invalid('amount', 'negative');
+    const total = sumBy(costs, (x) => x);
+    if (total <= 0) throw new Invalid('amount', 'required');
+    const payments = checkPayments(r.payments);
+    if (paid(payments) > total) throw new Invalid('payments', 'exceeds_total');
+    const records: BusinessRecord[] = [];
+    const due = sub(total, paid(payments));
+    let vendor: BusinessRecord<'party'> | null = null;
+    if (r.newVendor?.name.trim() || r.vendorId) vendor = await resolveParty(ctx, 'supplier', r.vendorId, r.newVendor, records);
+    if (vendor && !partyRoles(vendor.data).includes('repair_vendor')) {
+      const withRole = { ...vendor.data, roles: [...partyRoles(vendor.data), 'repair_vendor' as const] };
+      const existing = records.find((x) => x.id === vendor!.id);
+      if (existing) existing.data = withRole; else records.push(nextRecord(ctx, 'party', vendor.id, withRole, vendor.active, vendor));
+    }
+    if (due > 0 && !vendor) throw new Invalid('vendor', 'required');
+    // The item's cost grows by exactly this amount (quantity is 1 for used items).
+    records.push(nextRecord(ctx, 'product', p.id, { ...p.data, costPaise: add(p.data.costPaise, total) }, p.active, p));
+    const docId = r.opId, entryId = `${r.opId}-je`;
+    const entry = PostingRules.refurbishment(metaOf(ctx, entryId, r.date, docId, `Repair: ${p.data.name}`, division),
+      { productId: p.id, total, vendorId: vendor?.id ?? null, payments });
+    const body: RefurbishmentBody = {
+      productId: p.id, productName: p.data.name, category: r.category, details: r.details.trim(), vendorName: vendor?.data.name ?? '',
+      repairPaise: r.repairPaise, polishPaise: r.polishPaise, materialPaise: r.materialPaise, transportPaise: r.transportPaise, otherPaise: r.otherPaise,
+      totalPaise: total, payments, duePaise: due,
+    };
+    await ctx.repo.commit({
+      opId: r.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'refurbishment.create', records, entries: [entry],
+      documents: [{
+        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'refurbishment', date: r.date, number: null,
+        partyId: vendor?.id ?? null, journalEntryId: entryId, refId: p.id, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
+      }],
+      audit: { recordType: 'product', recordId: p.id, after: { repairCost: total, newCost: p.data.costPaise + total } },
+    });
+    return { id: docId, total, newCost: add(p.data.costPaise, total) };
+  });
+}
+
+/** Sets the status of an unsold OLD-division item (purchased → under repair → ready → reserved). */
+export function setItemStatus(ctx: Ctx, opId: string, productId: string, status: (typeof ITEM_STATUSES)[number]) {
+  return run(async () => {
+    if (!canEditRecord(ctx.role, 'product') || (!can(ctx.role, 'manage_inventory') && !can(ctx.role, 'manage_purchases'))) throw deny();
+    if (!(ITEM_STATUSES as readonly string[]).includes(status)) throw new Invalid('status', 'invalid_format');
+    const p = await ctx.repo.getRecord<'product'>(productId);
+    if (!p || p.kind !== 'product') throw new Invalid('product', 'required');
+    if (assertDivision(ctx, await divisionOfProduct(ctx, p.id)) !== 'OLD') throw new Invalid('product', 'wrong_division');
+    if ((await ctx.repo.stockOf(ctx.businessId, p.id)) <= 0) throw new Invalid('product', 'already_sold');
+    await ctx.repo.commit({
+      opId, businessId: ctx.businessId, userId: ctx.uid, action: 'item.status',
+      records: [nextRecord(ctx, 'product', p.id, { ...p.data, itemStatus: status }, p.active, p)],
+      audit: { recordType: 'product', recordId: p.id, before: { status: p.data.itemStatus ?? 'purchased' }, after: { status } },
+    });
   });
 }

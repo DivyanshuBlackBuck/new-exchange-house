@@ -6,6 +6,7 @@ import { firestore } from './client';
 import { SCHEMA_VERSION, JOURNAL_ENTRIES, RECORDS, dtoFromFirestore } from './dtos';
 import type { RemoteCursor, RemoteSyncDataSource } from '@/services/sync/syncEngine';
 import { isRole } from '@/types/roles';
+import { parseDivisions } from '@/types/models';
 
 const page = (after: RemoteCursor | null, limit: number): QueryConstraint[] => [
   orderBy('syncedAt'), orderBy(documentId()),
@@ -48,18 +49,25 @@ export const firestoreRemote: RemoteSyncDataSource = {
     const c: QueryConstraint[] = [];
     if (filter.createdBy) c.push(where('createdBy', '==', filter.createdBy));
     if (filter.types?.length) c.push(where('type', 'in', filter.types));
+    if (filter.divisions?.length) c.push(filter.divisions.length === 1 ? where('divisionId', '==', filter.divisions[0]) : where('divisionId', 'in', filter.divisions));
     // From the server: the local cache must never count as "already downloaded".
     const snap = await getDocsFromServer(query(collection(firestore(), 'businesses', businessId, JOURNAL_ENTRIES), ...c, ...page(after, limit)));
     return { entries: snap.docs.flatMap((d) => dtoFromFirestore(d.id, d.data()) ?? []), last: lastOf(snap), rawCount: snap.size };
   },
 
-  async pullCollection(businessId, coll, after, limit) {
-    const snap = await getDocsFromServer(query(collection(firestore(), 'businesses', businessId, coll), ...page(after, limit)));
+  async pullCollection(businessId, coll, after, limit, division) {
+    const c: QueryConstraint[] = division ? [where('divisionId', '==', division)] : [];
+    const snap = await getDocsFromServer(query(collection(firestore(), 'businesses', businessId, coll), ...c, ...page(after, limit)));
     return { docs: snap.docs.map((d) => ({ id: d.id, data: d.data() })), last: lastOf(snap), rawCount: snap.size };
   },
 
   async memberRole(businessId, uid) {
     const d = await getDoc(doc(firestore(), 'businesses', businessId, 'members', uid));
     return d.get('active') === true && isRole(d.get('role')) ? d.get('role') : null;
+  },
+
+  async memberDivisions(businessId, uid) {
+    const d = await getDoc(doc(firestore(), 'businesses', businessId, 'members', uid));
+    return parseDivisions(d.get('divisions'), d.get('role'));
   },
 };

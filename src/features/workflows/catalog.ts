@@ -1,7 +1,7 @@
 import { PostingRules } from '@/features/accounting/postingRules';
 import {
   type AdjustmentReason, type BusinessDocument, type BusinessRecord, type CategoryData, type ExpenseCategoryData, type PartyData,
-  type ProductData, type RecordKind, type RecordDatas, ADJUSTMENT_REASONS, CONDITIONS, PARTY_KINDS,
+  type ProductData, type RecordKind, type RecordDatas, ADJUSTMENT_REASONS, CONDITIONS, PARTY_KINDS, PARTY_ROLES,
 } from '@/features/documents/types';
 import { MAX_TAX_BPS } from '@/features/sales/pricing';
 import { MAIN_BRANCH_ID } from '@/types/models';
@@ -10,7 +10,9 @@ import type { EpochDay } from '@/utils/dates';
 import { newId } from '@/utils/ids';
 import { mul } from '@/utils/money';
 import { validators } from '@/utils/validators';
-import { type Ctx, Invalid, checkDate, checkText, deny, metaOf, nowOf, run } from './context';
+import { partyRoles } from '@/features/documents/types';
+import { type Ctx, Invalid, assertDivision, checkDate, checkText, deny, metaOf, nowOf, run, txDivision } from './context';
+import { type Division, isDivision } from '@/features/accounting/ledger';
 
 /** Builds the next version of a record (created or edited). */
 export function nextRecord<K extends RecordKind>(ctx: Ctx, kind: K, id: string, data: RecordDatas[K], active: boolean, existing: BusinessRecord<K> | null): BusinessRecord<K> {
@@ -59,13 +61,17 @@ export function saveProduct(ctx: Ctx, input: ProductInput) {
     const existing = input.id ? await ctx.repo.getRecord<'product'>(input.id) : null;
     if (input.id && !existing) throw new Invalid('id', 'invalid_format');
     if (existing) {
-      // Ownership and consignment links come from the source document and never change.
+      // Ownership, consignment links and the DIVISION come from the source document and never change.
       d.ownership = existing.data.ownership;
       d.consignmentId = existing.data.consignmentId;
       d.sourcePartyId = existing.data.sourcePartyId;
+      d.division = assertDivision(ctx, (await divisionOfProduct(ctx, existing.id)) ?? null);
       if (!can(ctx.role, 'view_costs')) d.costPaise = existing.data.costPaise;
-    } else if (d.ownership !== 'new') {
-      throw new Invalid('ownership', 'invalid_format'); // second-hand / consignment items are created by their own forms
+    } else {
+      d.division = txDivision(ctx);
+      // NEW division: new goods. OLD division: used goods already in the shop (opening stock);
+      // purchases of used items and consignment goods have their own forms.
+      d.ownership = d.division === 'NEW' ? 'new' : 'second_hand';
     }
     const others = (await ctx.repo.listRecords(ctx.businessId, 'product')).filter((p) => p.id !== input.id);
     if (d.sku && others.some((p) => p.data.sku.toLowerCase() === d.sku.toLowerCase())) throw new Invalid('sku', 'duplicate');
@@ -87,10 +93,10 @@ export function saveProduct(ctx: Ctx, input: ProductInput) {
       if (value > 0) {
         if (!canPostEntry(ctx.role, 'stock_adjustment')) throw deny();
         journalEntryId = `${input.opId}-je`;
-        entries.push(PostingRules.stockAdjustment(metaOf(ctx, journalEntryId, date, docId, `Opening stock: ${d.name}`), { productId: id, value, reason: 'opening' }));
+        entries.push(PostingRules.stockAdjustment(metaOf(ctx, journalEntryId, date, docId, `Opening stock: ${d.name}`, d.division!), { productId: id, value, reason: 'opening' }));
       }
       documents.push({
-        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'stock_adjustment', date, number: null, partyId: null,
+        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division: d.division!, docType: 'stock_adjustment', date, number: null, partyId: null,
         journalEntryId, refId: null, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
         body: { productId: id, productName: d.name, qtyDelta: qty, unitCostPaise: d.costPaise, valuePaise: value, reason: 'opening', notes: '' },
       });
@@ -111,6 +117,7 @@ export function setRecordActive(ctx: Ctx, opId: string, id: string, active: bool
     const existing = await ctx.repo.getRecord(id);
     if (!existing) throw new Invalid('id', 'invalid_format');
     if (!canEditRecord(ctx.role, existing.kind)) throw deny();
+    if (existing.kind === 'product') assertDivision(ctx, await divisionOfProduct(ctx, id));
     const rec = nextRecord(ctx, existing.kind, id, existing.data, active, existing);
     await ctx.repo.commit({
       opId, businessId: ctx.businessId, userId: ctx.uid, action: `${existing.kind}.${active ? 'activate' : 'deactivate'}`,
@@ -122,6 +129,7 @@ export function setRecordActive(ctx: Ctx, opId: string, id: string, active: bool
 export function validateParty(d: PartyData) {
   checkText('name', d.name, 120, true);
   if (!PARTY_KINDS.includes(d.kind)) throw new Invalid('kind', 'invalid_format');
+  if (d.roles && (!Array.isArray(d.roles) || d.roles.some((r) => !(PARTY_ROLES as readonly string[]).includes(r)))) throw new Invalid('roles', 'invalid_format');
   const phone = validators.phone(d.phone);
   if (phone) throw new Invalid('phone', phone);
   if (d.email.trim() && validators.email(d.email)) throw new Invalid('email', 'invalid_format');
@@ -144,6 +152,8 @@ export function saveParty(ctx: Ctx, opId: string, id: string | null, data: Party
     validateParty(d);
     const existing = id ? await ctx.repo.getRecord<'party'>(id) : null;
     if (existing) d.kind = existing.data.kind;
+    // A party keeps every role it ever had: roles are added, never silently lost.
+    d.roles = [...new Set([...(existing ? partyRoles(existing.data) : []), ...partyRoles(d)])];
     const rid = existing?.id ?? newId();
     await ctx.repo.commit({
       opId, businessId: ctx.businessId, userId: ctx.uid, action: existing ? 'party.update' : 'party.create',
@@ -203,6 +213,8 @@ export function adjustStock(ctx: Ctx, input: { opId: string; productId: string; 
     checkText('notes', input.notes, 300);
     const p = await ctx.repo.getRecord<'product'>(input.productId);
     if (!p || p.kind !== 'product') throw new Invalid('product', 'required');
+    // Always in the product's own division: stock never moves between divisions.
+    const division = assertDivision(ctx, await divisionOfProduct(ctx, p.id));
     const docId = input.opId;
     const value = p.data.ownership === 'consignment' ? 0 : mul(p.data.costPaise, input.qtyDelta);
     const entries = [];
@@ -210,13 +222,13 @@ export function adjustStock(ctx: Ctx, input: { opId: string; productId: string; 
     if (value !== 0) {
       if (!canPostEntry(ctx.role, 'stock_adjustment')) throw deny();
       journalEntryId = `${input.opId}-je`;
-      entries.push(PostingRules.stockAdjustment(metaOf(ctx, journalEntryId, input.date, docId, `${p.data.name}: ${input.reason}`),
+      entries.push(PostingRules.stockAdjustment(metaOf(ctx, journalEntryId, input.date, docId, `${p.data.name}: ${input.reason}`, division),
         { productId: p.id, value, reason: input.reason }));
     }
     await ctx.repo.commit({
       opId: input.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'stock.adjust', entries,
       documents: [{
-        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, docType: 'stock_adjustment', date: input.date, number: null,
+        id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'stock_adjustment', date: input.date, number: null,
         partyId: null, journalEntryId, refId: null, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
         body: { productId: p.id, productName: p.data.name, qtyDelta: input.qtyDelta, unitCostPaise: p.data.costPaise, valuePaise: value, reason: input.reason, notes: input.notes.trim() },
       }],
@@ -229,5 +241,11 @@ export function adjustStock(ctx: Ctx, input: { opId: string; productId: string; 
 
 export const emptyProduct = (defaults: Partial<ProductData> = {}): ProductData => ({
   name: '', categoryId: null, sku: '', barcode: '', unit: 'pcs', pricePaise: 0, costPaise: 0, taxBps: 0, ownership: 'new',
-  condition: 'new', lowStock: null, description: '', sourcePartyId: null, consignmentId: null, ...defaults,
+  condition: 'new', lowStock: null, description: '', sourcePartyId: null, consignmentId: null, division: null, ...defaults,
 });
+
+/** A product's permanent division (stored on the record; derived for records made before divisions). */
+export async function divisionOfProduct(ctx: Ctx, productId: string): Promise<Division | null> {
+  const r = await ctx.repo.db.first<{ divisionId: string | null }>('SELECT divisionId FROM records WHERE id = ?', [productId]);
+  return isDivision(r?.divisionId) ? r!.divisionId as Division : null;
+}

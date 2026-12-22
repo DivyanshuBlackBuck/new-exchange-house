@@ -1,6 +1,7 @@
 import type { Paise } from '@/utils/money';
 import type { EpochDay } from '@/utils/dates';
 import type { Payment } from '@/features/accounting/postingRules';
+import type { Division, DivisionScope } from '@/features/accounting/ledger';
 
 /**
  * Business documents are IMMUTABLE once saved (like journal entries). A mistake is corrected by a
@@ -9,7 +10,7 @@ import type { Payment } from '@/features/accounting/postingRules';
  */
 export const DOC_TYPES = [
   'sale', 'sale_return', 'purchase', 'purchase_return', 'second_hand_purchase', 'consignment_intake', 'consignment_return',
-  'stock_adjustment', 'void',
+  'stock_adjustment', 'refurbishment', 'void',
 ] as const;
 export type DocType = (typeof DOC_TYPES)[number];
 export const isDocType = (v: unknown): v is DocType => typeof v === 'string' && (DOC_TYPES as readonly string[]).includes(v);
@@ -83,7 +84,20 @@ export interface PurchaseReturnBody {
   refunds: Payment[];
   reason: string;
 }
+/** One used item bought from a person: a unique stock item (quantity 1). */
+export interface SecondHandItem {
+  productId: string; productName: string; condition: Condition;
+  /** Price paid to the seller for this item. */
+  purchasePaise: Paise;
+  /** Costs paid at purchase time and capitalised into this item (repair, transport, loading, other). */
+  repairPaise: Paise; transportPaise: Paise; loadingPaise: Paise; otherPaise: Paise;
+  totalCostPaise: Paise;
+  expectedPricePaise: Paise;
+}
 export interface SecondHandBody {
+  /** Several items can be bought from the same seller in one purchase. */
+  items?: SecondHandItem[];
+  /** Single-item purchases made before multi-item support (kept readable). */
   productId: string; productName: string;
   sellerName: string; sellerPhone: string; sellerAddress: string;
   /** Optional ID reference (e.g. last 4 digits of an ID card). Keep minimal. */
@@ -95,6 +109,30 @@ export interface SecondHandBody {
   payments: Payment[];
   duePaise: Paise;
   notes: string;
+}
+
+/** Items of a second-hand purchase (new multi-item format, or the single item of an older one). */
+export function secondHandItems(b: SecondHandBody): SecondHandItem[] {
+  if (b.items?.length) return b.items;
+  return [{ productId: b.productId, productName: b.productName, condition: b.condition, purchasePaise: b.purchasePaise, repairPaise: b.repairPaise,
+    transportPaise: b.transportPaise, loadingPaise: b.loadingPaise, otherPaise: b.otherPaise, totalCostPaise: b.totalCostPaise, expectedPricePaise: b.expectedPricePaise }];
+}
+
+/**
+ * Repair / refurbishment of one OLD-division item after it was bought. Every cost here is
+ * capitalised into that item's cost (inventory), not booked as a shop expense — so it is counted
+ * once, in the item's profit when it sells.
+ */
+export const REPAIR_CATEGORIES = ['carpentry', 'polishing', 'upholstery', 'painting', 'hardware', 'cleaning', 'other'] as const;
+export interface RefurbishmentBody {
+  productId: string; productName: string;
+  category: (typeof REPAIR_CATEGORIES)[number];
+  details: string;
+  vendorName: string;
+  repairPaise: Paise; polishPaise: Paise; materialPaise: Paise; transportPaise: Paise; otherPaise: Paise;
+  totalPaise: Paise;
+  payments: Payment[];
+  duePaise: Paise;
 }
 export interface ConsignmentBody {
   productId: string; productName: string;
@@ -130,13 +168,15 @@ export interface VoidBody {
 export interface DocBodies {
   sale: SaleBody; sale_return: SaleReturnBody; purchase: PurchaseBody; purchase_return: PurchaseReturnBody;
   second_hand_purchase: SecondHandBody; consignment_intake: ConsignmentBody; consignment_return: ConsignmentReturnBody;
-  stock_adjustment: StockAdjustmentBody; void: VoidBody;
+  stock_adjustment: StockAdjustmentBody; refurbishment: RefurbishmentBody; void: VoidBody;
 }
 
 export interface BusinessDocument<T extends DocType = DocType> {
   id: string;
   businessId: string;
   branchId: string;
+  /** NEW or OLD furniture division; permanent (null only for records made before divisions). */
+  division: Division | null;
   docType: T;
   date: EpochDay;
   /** Human document number (invoice no., bill no.). */
@@ -155,12 +195,27 @@ export interface BusinessDocument<T extends DocType = DocType> {
 // ---------------------------------------------------------------------------------------------
 // Editable master data ("records"): last-writer-wins by updatedAtMillis. Never deleted — deactivated.
 
-export const RECORD_KINDS = ['product', 'category', 'party', 'order', 'expense_category'] as const;
+export const RECORD_KINDS = ['product', 'category', 'party', 'order', 'expense_category', 'division_assignment'] as const;
 export type RecordKind = (typeof RECORD_KINDS)[number];
 export const isRecordKind = (v: unknown): v is RecordKind => typeof v === 'string' && (RECORD_KINDS as readonly string[]).includes(v);
 
 export type PartyKind = 'customer' | 'supplier' | 'seller' | 'owner';
 export const PARTY_KINDS: PartyKind[] = ['customer', 'supplier', 'seller', 'owner'];
+/**
+ * One shared party directory: a person or firm can have several roles (e.g. a dealer who also buys
+ * old furniture). Balances are always kept per division from the ledger.
+ */
+export const PARTY_ROLES = ['customer', 'dealer', 'seller', 'buyer', 'repair_vendor', 'transporter', 'owner'] as const;
+export type PartyRole = (typeof PARTY_ROLES)[number];
+/** Roles of a party, including parties saved before multi-role support (their `kind`). */
+export function partyRoles(d: { kind?: PartyKind; roles?: PartyRole[] }): PartyRole[] {
+  const base: PartyRole[] = d.kind === 'supplier' ? ['dealer'] : d.kind ? [d.kind] : [];
+  return [...new Set([...(d.roles ?? []), ...base])];
+}
+
+/** Lifecycle of a second-hand (OLD division) item. "sold" and "returned" are derived from stock. */
+export const ITEM_STATUSES = ['purchased', 'under_repair', 'ready', 'reserved'] as const;
+export type ItemStatus = (typeof ITEM_STATUSES)[number] | 'sold' | 'returned';
 
 export interface ProductData {
   name: string;
@@ -180,10 +235,18 @@ export interface ProductData {
   /** Second-hand seller / consignment owner (party id). */
   sourcePartyId: string | null;
   consignmentId: string | null;
+  /** NEW or OLD furniture; set once when the item is created and never changed (no stock transfers). */
+  division?: Division | null;
+  /** OLD-division items: purchased / under repair / ready for sale / reserved. */
+  itemStatus?: (typeof ITEM_STATUSES)[number];
 }
 export interface CategoryData { name: string; parentId: string | null }
 export interface PartyData {
-  name: string; kind: PartyKind; phone: string; email: string; address: string; gstin: string; notes: string;
+  name: string;
+  /** Primary role (kept for compatibility); `roles` lists every role the party has. */
+  kind: PartyKind;
+  roles?: PartyRole[];
+  phone: string; email: string; address: string; gstin: string; notes: string;
   /** 0 = no limit. */
   creditLimitPaise: Paise;
 }
@@ -205,11 +268,16 @@ export interface OrderData {
   status: OrderStatus;
   saleId: string | null;
   notes: string;
+  /** Orders belong to one division (their products' division). */
+  division?: Division | null;
 }
 export interface ExpenseCategoryData { name: string; code: string }
+/** Owner's classification of a record created before divisions existed. Only fills a missing division. */
+export interface DivisionAssignmentData { name: string; targetType: 'product' | 'document' | 'entry'; targetId: string; division: DivisionScope; reason: string }
 
 export interface RecordDatas {
   product: ProductData; category: CategoryData; party: PartyData; order: OrderData; expense_category: ExpenseCategoryData;
+  division_assignment: DivisionAssignmentData;
 }
 
 export interface BusinessRecord<K extends RecordKind = RecordKind> {
@@ -221,6 +289,8 @@ export interface BusinessRecord<K extends RecordKind = RecordKind> {
   updatedAtMillis: number;
   updatedBy: string;
   createdAtMillis: number;
+  /** Division of division-bound records (products, orders); null for shared ones (parties…). */
+  division?: Division | null;
 }
 
 /** Built-in expense categories (codes are stored; labels are translated). */

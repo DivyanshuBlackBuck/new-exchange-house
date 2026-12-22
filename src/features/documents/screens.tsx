@@ -1,20 +1,21 @@
 import React, { useMemo, useState } from 'react';
 import { FlatList, View } from 'react-native';
-import { Appbar, Button, Dialog, Divider, Portal, Searchbar, Text } from 'react-native-paper';
+import { Button, Dialog, Divider, Icon, Portal, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Banner, Card, ChipTabs, KV, ListCard, ListRow, NoAccess, PaymentsEditor, QtyStepper, RangeFilter, Screen, StatusChip, rangeOf, rowsToPayments,
-  useFmt, useSnack, type PaymentRow, type RangePreset,
+  Banner, Card, ChipTabs, DivisionChip, KV, ListCard, ListRow, NoAccess, PaymentsEditor, QtyStepper, RangeFilter, Screen, StatusChip, rangeOf, rowsToPayments, useFmt, useSnack, type PaymentRow, type RangePreset, SearchField, HeaderButton, GroupedItem, SummaryStrip, Avatar,
 } from '@/components/kit';
 import { EmptyState, ErrorBanner, Field, LoadingView, PrimaryButton, useErrorText } from '@/components/ui';
 import { useBiz, useOperationId } from '@/hooks/useBiz';
+import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository } from '@/repositories';
 import type {
-  BusinessDocument, ConsignmentBody, DocItem, DocType, PurchaseBody, PurchaseReturnBody, SaleBody, SaleReturnBody, SecondHandBody,
+  BusinessDocument, ConsignmentBody, DocItem, DocType, PurchaseBody, PurchaseReturnBody, SaleBody, SaleReturnBody, SecondHandBody, RefurbishmentBody,
   StockAdjustmentBody, VoidBody,
 } from '@/features/documents/types';
+import { secondHandItems } from '@/features/documents/types';
 import { documentDues } from '@/features/workflows/balances';
 import { returnedQtyOf, voidDocument } from '@/features/workflows/documents';
 import { createSaleReturn } from '@/features/workflows/sales';
@@ -24,13 +25,14 @@ import { printHtml, sharePdf } from '@/services/files';
 import { canCreateDoc, canPostEntry } from '@/types/roles';
 import { AppError } from '@/types/models';
 import { todayEpochDay } from '@/utils/dates';
-import { type Paise, mulDivRound, sumBy } from '@/utils/money';
-import { space, useAppTheme } from '@/theme/theme';
+import { type Paise, formatCompact, mulDivRound, sumBy } from '@/utils/money';
+import { radius, space, useAppTheme } from '@/theme/theme';
+import { PressableScale } from '@/components/motion';
 
 const docIcon: Record<DocType, string> = {
   sale: 'receipt-text-outline', sale_return: 'keyboard-return', purchase: 'cart-arrow-down', purchase_return: 'cart-arrow-up',
   second_hand_purchase: 'recycle', consignment_intake: 'handshake-outline', consignment_return: 'hand-back-left-outline',
-  stock_adjustment: 'tune-vertical', void: 'cancel',
+  stock_adjustment: 'tune-vertical', refurbishment: 'hammer-wrench', void: 'cancel',
 };
 
 /** Headline amount of any document. */
@@ -60,11 +62,12 @@ export function DocumentScreen() {
     const linked = await repo.listDocuments(biz.bid, { refId: id });
     const party = doc.partyId ? await repo.getRecord<'party'>(doc.partyId) : null;
     let due: Paise | null = null;
-    if (doc.partyId && !doc.voided && (doc.docType === 'sale' || doc.docType === 'purchase' || doc.docType === 'second_hand_purchase')) {
+    if (doc.partyId && !doc.voided && doc.division && (doc.docType === 'sale' || doc.docType === 'purchase' || doc.docType === 'second_hand_purchase' || doc.docType === 'refurbishment')) {
       const isSale = doc.docType === 'sale';
-      const docs = await repo.listDocuments(biz.bid, { types: isSale ? ['sale'] : ['purchase', 'second_hand_purchase'], partyId: doc.partyId });
+      // Dues are per division: a bill is settled only by payments in its own division.
+      const docs = await repo.listDocuments(biz.bid, { types: isSale ? ['sale'] : ['purchase', 'second_hand_purchase', 'refurbishment'], partyId: doc.partyId, division: doc.division });
       const dues = await documentDues(repo, biz.bid, doc.partyId, isSale ? 'RECEIVABLES' : 'PAYABLES',
-        docs.filter((d) => !d.voided).map((d) => ({ id: d.id, day: d.date, createdAtMillis: d.createdAtMillis, amount: docTotal(d) })));
+        docs.filter((d) => !d.voided).map((d) => ({ id: d.id, day: d.date, createdAtMillis: d.createdAtMillis, amount: docTotal(d) })), doc.division);
       due = dues.find((x) => x.id === id)?.due ?? 0;
     }
     return { doc, linked, party, due };
@@ -90,18 +93,41 @@ export function DocumentScreen() {
   return (
     <Screen title={`${t(`doc_${doc.docType}`)}${doc.number ? ` ${doc.number}` : ''}`} subtitle={f.day(doc.date)}
       actions={<>
-        <Appbar.Action icon="printer-outline" onPress={async () => printHtml(await html())} accessibilityLabel={t('action_print')} />
-        <Appbar.Action icon="share-variant-outline" onPress={async () => sharePdf(`${doc.docType}-${doc.number ?? doc.id.slice(0, 8)}`, await html())} accessibilityLabel={t('action_share_pdf')} />
+        <HeaderButton icon="printer-outline" onPress={async () => printHtml(await html())} label={t('action_print')} />
+        <HeaderButton icon="share-variant-outline" onPress={async () => sharePdf(`${doc.docType}-${doc.number ?? doc.id.slice(0, 8)}`, await html())} label={t('action_share_pdf')} />
       </>}>
       <ErrorBanner message={et(err)} />
       {doc.voided ? <Banner icon="cancel" tone="warning" text={t('doc_is_voided')} /> : null}
-      {data.party ? (
-        <Card onPress={() => router.push({ pathname: '/party/[id]', params: { id: data.party!.id } })}>
-          <Text variant="labelMedium">{t(`party_${data.party.data.kind}`)}</Text>
-          <Text variant="titleMedium">{data.party.data.name}</Text>
-          {data.party.data.phone ? <Text variant="bodySmall">{data.party.data.phone}</Text> : null}
-        </Card>
-      ) : null}
+      <Card>
+        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <View style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: theme.ext.infoContainer, alignItems: 'center', justifyContent: 'center' }}>
+            <Icon source={docIcon[doc.docType]} size={26} color={theme.colors.secondary} />
+          </View>
+          <View style={{ flex: 1, marginLeft: space.md }}>
+            <Text variant="labelMedium" style={{ color: theme.colors.onSurfaceVariant }}>{t(`doc_${doc.docType}`)}{doc.number ? ` · ${doc.number}` : ''}</Text>
+            <Text variant="headlineSmall" style={{ fontWeight: '800', fontVariant: ['tabular-nums'], textDecorationLine: doc.voided ? 'line-through' : 'none' }}>{f.money(docTotal(doc))}</Text>
+          </View>
+        </View>
+        <View style={{ flexDirection: 'row', gap: space.xs, marginTop: space.md, flexWrap: 'wrap' }}>
+          <DivisionChip division={doc.division} />
+          {doc.voided ? <StatusChip label={t('status_voided')} tone="negative" />
+            : data.due !== null && data.due > 0 ? <StatusChip label={`${t('label_due')} ${f.money(data.due)}`} tone="warning" />
+              : data.due === 0 ? <StatusChip label={t('status_paid')} tone="positive" /> : null}
+          <StatusChip label={f.day(doc.date)} tone="neutral" />
+        </View>
+        {data.party ? (
+          <PressableScale onPress={() => router.push({ pathname: '/party/[id]', params: { id: data.party!.id } })} scaleTo={0.98} hapticOnPress={false}
+            style={{ flexDirection: 'row', alignItems: 'center', marginTop: space.md, padding: space.md, borderRadius: radius.sm + 2, backgroundColor: theme.colors.surfaceVariant }}>
+            <Avatar name={data.party.data.name} size={36} />
+            <View style={{ flex: 1, marginLeft: space.md }}>
+              <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>{t(`party_${data.party.data.kind}`)}</Text>
+              <Text variant="titleSmall" style={{ fontWeight: '700' }}>{data.party.data.name}</Text>
+              {data.party.data.phone ? <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{data.party.data.phone}</Text> : null}
+            </View>
+            <Icon source="chevron-right" size={18} color={theme.colors.outline} />
+          </PressableScale>
+        ) : null}
+      </Card>
       <DocBody doc={doc} costs={costs} />
       {data.due !== null && data.due > 0 ? (
         <Card>
@@ -115,7 +141,7 @@ export function DocumentScreen() {
               onPress={() => router.push({ pathname: '/payment', params: { mode: 'pay', partyId: doc.partyId!, docId: doc.id } })}>{t('action_pay')}</Button>
           ) : null}
         </Card>
-      ) : data.due === 0 ? <StatusChip label={t('status_paid')} tone="positive" /> : null}
+      ) : null}
       {data.linked.length ? (
         <>
           <Text variant="titleMedium">{t('linked_documents')}</Text>
@@ -236,20 +262,48 @@ function DocBody({ doc, costs }: { doc: BusinessDocument; costs: boolean }) {
     }
     case 'second_hand_purchase': {
       const s = doc.body as SecondHandBody;
+      const items = secondHandItems(s);
+      return (
+        <>
+          {items.map((it) => (
+            <Card key={it.productId} onPress={() => router.push({ pathname: '/product/[id]', params: { id: it.productId } })}>
+              <KV label={t('field_item')} value={it.productName} bold />
+              <KV label={t('field_condition')} value={t(`condition_${it.condition}`)} />
+              <KV label={t('field_purchase_price')} value={f.money(it.purchasePaise)} />
+              {it.repairPaise ? <KV label={t('field_repair_cost')} value={f.money(it.repairPaise)} /> : null}
+              {it.transportPaise ? <KV label={t('field_transport_cost')} value={f.money(it.transportPaise)} /> : null}
+              {it.loadingPaise ? <KV label={t('field_loading_cost')} value={f.money(it.loadingPaise)} /> : null}
+              {it.otherPaise ? <KV label={t('field_other_cost')} value={f.money(it.otherPaise)} /> : null}
+              <KV label={t('label_item_cost')} value={f.money(it.totalCostPaise)} bold />
+              {it.expectedPricePaise ? <KV label={t('field_expected_price')} value={f.money(it.expectedPricePaise)} tone="muted" /> : null}
+            </Card>
+          ))}
+          <Card>
+            {s.sellerIdRef ? <KV label={t('field_id_ref')} value={s.sellerIdRef} /> : null}
+            <KV label={t('label_total_cost')} value={f.money(s.totalCostPaise)} bold />
+            <Pays label={t('label_paid')} list={s.payments} />
+            <KV label={t('label_credit_at_purchase')} value={f.money(s.duePaise)} />
+          </Card>
+        </>
+      );
+    }
+    case 'refurbishment': {
+      const r = doc.body as RefurbishmentBody;
       return (
         <Card>
-          <KV label={t('field_item')} value={s.productName} bold />
-          <KV label={t('field_condition')} value={t(`condition_${s.condition}`)} />
-          {s.sellerIdRef ? <KV label={t('field_id_ref')} value={s.sellerIdRef} /> : null}
-          <KV label={t('field_purchase_price')} value={f.money(s.purchasePaise)} />
-          {s.repairPaise ? <KV label={t('field_repair_cost')} value={f.money(s.repairPaise)} /> : null}
-          {s.transportPaise ? <KV label={t('field_transport_cost')} value={f.money(s.transportPaise)} /> : null}
-          {s.loadingPaise ? <KV label={t('field_loading_cost')} value={f.money(s.loadingPaise)} /> : null}
-          {s.otherPaise ? <KV label={t('field_other_cost')} value={f.money(s.otherPaise)} /> : null}
-          <KV label={t('label_total_cost')} value={f.money(s.totalCostPaise)} bold />
-          <Pays label={t('label_paid')} list={s.payments} />
-          <KV label={t('label_credit_at_purchase')} value={f.money(s.duePaise)} />
-          <Button icon="sofa-outline" onPress={() => router.push({ pathname: '/product/[id]', params: { id: s.productId } })}>{t('action_view_item')}</Button>
+          <KV label={t('field_item')} value={r.productName} bold />
+          <KV label={t('field_repair_category')} value={t(`repair_${r.category}`)} />
+          {r.details ? <Text variant="bodySmall">{r.details}</Text> : null}
+          {r.vendorName ? <KV label={t('field_repair_vendor')} value={r.vendorName} /> : null}
+          {r.repairPaise ? <KV label={t('field_repair_cost')} value={f.money(r.repairPaise)} /> : null}
+          {r.polishPaise ? <KV label={t('field_polish_cost')} value={f.money(r.polishPaise)} /> : null}
+          {r.materialPaise ? <KV label={t('field_material_cost')} value={f.money(r.materialPaise)} /> : null}
+          {r.transportPaise ? <KV label={t('field_transport_cost')} value={f.money(r.transportPaise)} /> : null}
+          {r.otherPaise ? <KV label={t('field_other_cost')} value={f.money(r.otherPaise)} /> : null}
+          <KV label={t('label_total')} value={f.money(r.totalPaise)} bold note={t('refurbish_cost_note')} />
+          <Pays label={t('label_paid')} list={r.payments} />
+          {r.duePaise ? <KV label={t('label_due')} value={f.money(r.duePaise)} tone="negative" /> : null}
+          <Button icon="sofa-outline" onPress={() => router.push({ pathname: '/product/[id]', params: { id: r.productId } })}>{t('action_view_item')}</Button>
         </Card>
       );
     }
@@ -298,7 +352,7 @@ export function SalesListScreen() {
   const [range, setRange] = useState(rangeOf('month'));
   const [tab, setTab] = useState<'sale' | 'sale_return'>('sale');
   const [q, setQ] = useState('');
-  const { data } = useLive(async () => (await getBusinessRepository()).listDocuments(biz.bid, { types: [tab], range }), [biz.bid, tab, range]);
+  const { data } = useLive(async () => (await getBusinessRepository()).listDocuments(biz.bid, { types: [tab], range, division: biz.division }), [biz.bid, tab, range, biz.division]);
   const rows = useMemo(() => {
     const s = q.trim().toLowerCase();
     const mineOnly = !biz.can('view_financial_summary');
@@ -308,21 +362,31 @@ export function SalesListScreen() {
   const total = sumBy(rows.filter((d) => !d.voided), docTotal);
   return (
     <Screen title={t('sales_history')} scroll={false}>
-      <View style={{ paddingHorizontal: space.lg, gap: space.xs }}>
-        <ChipTabs value={tab} onChange={setTab} options={[{ value: 'sale', label: t('doc_sale_plural') }, { value: 'sale_return', label: t('doc_sale_return_plural') }]} />
-        <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
-        <Searchbar value={q} onChangeText={setQ} placeholder={t('search_invoices')} />
-        <Text variant="titleSmall" style={{ marginVertical: space.xs }}>{t('label_count_total', { arg1: rows.length, arg2: f.money(total) })}</Text>
-      </View>
-      <FlatList data={rows} keyExtractor={(d) => d.id} ItemSeparatorComponent={Divider} contentContainerStyle={{ paddingBottom: 80 }}
-        ListEmptyComponent={<EmptyState title={t('empty_sales')} body="" icon="receipt-text-outline" />}
-        renderItem={({ item: d }) => {
+      <FlatList data={rows} keyExtractor={(d) => d.id} contentContainerStyle={{ paddingHorizontal: space.lg, paddingBottom: 100 }}
+        ListHeaderComponent={
+          <View style={{ gap: space.md, marginBottom: space.md }}>
+            <DivisionBar />
+            <ChipTabs value={tab} onChange={setTab} options={[{ value: 'sale', label: t('doc_sale_plural'), icon: 'receipt-text-outline' }, { value: 'sale_return', label: t('doc_sale_return_plural'), icon: 'keyboard-return' }]} />
+            <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
+            <SummaryStrip items={[
+              { label: t('label_invoices'), value: String(rows.filter((d) => !d.voided).length) },
+              { label: t('label_total'), value: formatCompact(total) },
+              { label: t('label_on_credit'), value: formatCompact(sumBy(rows.filter((d) => !d.voided && d.docType === 'sale'), (d) => (d.body as SaleBody).duePaise ?? 0)), tone: 'warning' },
+            ]} />
+            <SearchField value={q} onChangeText={setQ} placeholder={t('search_invoices')} />
+          </View>
+        }
+        ListEmptyComponent={<EmptyState title={t('empty_sales')} body={t('empty_sales_body')} icon="receipt-text-outline" />}
+        renderItem={({ item: d, index }) => {
           const b = d.body as SaleBody;
           return (
-            <ListRow icon={docIcon[d.docType]} title={`${d.number ?? ''} · ${b.customerName || (d.docType === 'sale' ? t('walk_in_customer') : '')}`}
+            <GroupedItem index={index} count={rows.length}>
+            <ListRow icon={docIcon[d.docType]} iconTone={d.docType === 'sale_return' ? 'warning' : 'positive'} title={`${d.number ?? ''} · ${b.customerName || (d.docType === 'sale' ? t('walk_in_customer') : '')}`}
               subtitle={`${f.day(d.date)}${d.voided ? ` · ${t('status_voided')}` : ''}${d.docType === 'sale' && b.duePaise ? ` · ${t('label_credit_amount', { arg1: f.money(b.duePaise) })}` : ''}`}
               right={f.money(docTotal(d))} strike={d.voided} tone={d.docType === 'sale' && b.duePaise ? 'warning' : undefined}
-              onPress={() => router.push({ pathname: '/document/[id]', params: { id: d.id } })} />
+              onPress={() => router.push({ pathname: '/document/[id]', params: { id: d.id } })}
+              below={!biz.division ? <DivisionChip division={d.division} /> : undefined} />
+            </GroupedItem>
           );
         }} />
     </Screen>

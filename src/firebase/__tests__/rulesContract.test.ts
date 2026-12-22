@@ -28,7 +28,7 @@ const uploaded = (payload: object) => Object.keys({ ...payload, schemaVersion: S
 describe('Firestore rules contract', () => {
   it('journal entry documents match the journal_entries allow-list', () => {
     const e = PostingRules.sale(
-      { id: 'x', businessId: 'b', branchId: 'main', date: 1, createdBy: 'u', createdAtMillis: 1 },
+      { id: 'x', businessId: 'b', branchId: 'main', division: 'NEW', date: 1, createdBy: 'u', createdAtMillis: 1 },
       { customerId: 'c', items: [{ kind: 'owned', amount: rupees(10), cost: rupees(5) }], tax: rupees(1), payments: [] },
     );
     const dto = entryToDto(e);
@@ -85,7 +85,7 @@ describe('Firestore rules contract (business modules)', () => {
   });
   it('document and record uploads match the allow-lists', () => {
     const d = documentToDto({
-      id: 'd', businessId: 'b', branchId: 'main', docType: 'void', date: 1, number: null, partyId: null, journalEntryId: null, refId: 'x',
+      id: 'd', businessId: 'b', branchId: 'main', division: 'NEW', docType: 'void', date: 1, number: null, partyId: null, journalEntryId: null, refId: 'x',
       body: { voidsId: 'x', voidsType: 'sale', voidsNumber: '', reason: '' }, createdBy: 'u', createdAtMillis: 1,
     });
     expect(uploaded(d)).toEqual(allowedKeys(DOCUMENTS));

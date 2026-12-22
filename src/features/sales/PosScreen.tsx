@@ -1,14 +1,13 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { View } from 'react-native';
-import { Appbar, Button, Dialog, Divider, IconButton, Portal, Searchbar, Text } from 'react-native-paper';
+import { ScrollView, StyleSheet, View } from 'react-native';
+import { Button, Dialog, Divider, Icon, IconButton, Portal, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Banner, Card, ChipTabs, KV, ListRow, NoAccess, PaymentsEditor, PickerDialog, QtyStepper, Screen, SelectField, money0, rowsToPayments,
-  toInput, useFmt, type PaymentRow,
+  Banner, Card, ChipTabs, DivisionPicker, KV, ListRow, NoAccess, PaymentsEditor, PickerDialog, QtyStepper, Screen, SelectField, money0, rowsToPayments, toInput, useFmt, type PaymentRow, SearchField, HeaderButton, ActionBar, StatusChip,
 } from '@/components/kit';
-import { ConfirmDialog, ErrorBanner, Field, InfoCard, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
-import { useBiz, useOperationId } from '@/hooks/useBiz';
+import { ConfirmDialog, EmptyState, ErrorBanner, Field, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
+import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository } from '@/repositories';
 import { createSale, type CartLine } from '@/features/workflows/sales';
@@ -20,18 +19,21 @@ import { printHtml, sharePdf } from '@/services/files';
 import { AppError } from '@/types/models';
 import { todayEpochDay } from '@/utils/dates';
 import { type Paise, sumBy } from '@/utils/money';
-import { space } from '@/theme/theme';
+import { elevation, radius, space, useAppTheme } from '@/theme/theme';
+import { FadeInItem, PressableScale, SuccessMark } from '@/components/motion';
 import { taxLabel } from '@/features/inventory/screens';
 
-interface Line extends CartLine { name: string; stock: number; kind: string }
+interface Line extends CartLine { name: string; stock: number; kind: string; division: string | null }
 
 export function PosScreen() {
   const { t, i18n } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
   const et = useErrorText();
+  const theme = useAppTheme();
   const params = useLocalSearchParams<{ add?: string; orderId?: string }>();
   const op = useOperationId();
+  const tx = useTxDivision();
   const numberRef = useRef<{ op: string; number: string } | null>(null);
   const [q, setQ] = useState('');
   const [cart, setCart] = useState<Line[]>([]);
@@ -51,25 +53,35 @@ export function PosScreen() {
   const [stockProblem, setStockProblem] = useState<string | null>(null);
   const [done, setDone] = useState<{ id: string; number: string; total: Paise; due: Paise } | null>(null);
   const [handled, setHandled] = useState<string | null>(null);
+  const [mixProblem, setMixProblem] = useState<string | null>(null);
 
   const { data } = useLive(async () => {
     const repo = await getBusinessRepository();
     const [products, stock, customers] = await Promise.all([
       repo.listRecords(biz.bid, 'product', { activeOnly: true }), repo.stockMap(biz.bid), repo.listRecords(biz.bid, 'party', { activeOnly: true }),
     ]);
-    const advance = customerId ? await balances.customerAdvance(repo, biz.bid, customerId) : 0;
-    const due = customerId ? await balances.customerDue(repo, biz.bid, customerId) : 0;
+    // Advances and dues are kept per division: only this sale's division counts here.
+    const advance = customerId && tx.division ? await balances.customerAdvance(repo, biz.bid, customerId, tx.division) : 0;
+    const due = customerId && tx.division ? await balances.customerDue(repo, biz.bid, customerId, tx.division) : 0;
     const order = params.orderId ? await repo.getRecord<'order'>(params.orderId) : null;
     return { products, stock, customers: customers.filter((c) => c.data.kind === 'customer'), advance, due, order };
-  }, [biz.bid, customerId, params.orderId]);
+  }, [biz.bid, customerId, params.orderId, tx.division]);
 
   const add = (productId: string, qty = 1, unitPaise?: number) => {
     const p = data?.products.find((x) => x.id === productId);
     if (!p) return;
+    // A sale belongs to one division: the first item fixes it (taken from the item itself, never guessed);
+    // items of the other division cannot be added to the same bill.
+    const pd = p.division ?? null;
+    if (!pd) { setMixProblem(t('error_unclassified')); return; }
+    if (tx.division && pd !== tx.division) { setMixProblem(t('error_mixed_division', { arg1: t(`division_${tx.division}`) })); return; }
+    if (!tx.allowed.includes(pd)) return;
+    setMixProblem(null);
+    if (!tx.division) tx.setDivision(pd);
     setCart((c) => {
       const i = c.findIndex((l) => l.productId === productId);
       if (i >= 0) return c.map((l, j) => (j === i ? { ...l, qty: l.qty + qty } : l));
-      return [...c, { productId, qty, unitPaise: unitPaise ?? p.data.pricePaise, discountPaise: 0, taxBps: p.data.taxBps, name: p.data.name, stock: data?.stock.get(p.id) ?? 0, kind: p.data.ownership }];
+      return [...c, { productId, qty, unitPaise: unitPaise ?? p.data.pricePaise, discountPaise: 0, taxBps: p.data.taxBps, name: p.data.name, stock: data?.stock.get(p.id) ?? 0, kind: p.data.ownership, division: pd }];
     });
   };
   // Deep links: "Sell" from a product, or invoice an order.
@@ -100,9 +112,12 @@ export function PosScreen() {
   const results = useMemo(() => {
     if (!data || !q.trim()) return [];
     const s = q.trim().toLowerCase();
-    return data.products.filter((p) => `${p.data.name} ${p.data.sku} ${p.data.barcode}`.toLowerCase().includes(s)).slice(0, 8);
-  }, [data, q]);
+    return data.products.filter((p) => !tx.division || p.division === tx.division).filter((p) => `${p.data.name} ${p.data.sku} ${p.data.barcode}`.toLowerCase().includes(s)).slice(0, 8);
+  }, [data, q, tx.division]);
 
+  const quick = useMemo(() => (data ? data.products
+    .filter((p) => (data.stock.get(p.id) ?? 0) > 0 && (!tx.division || p.division === tx.division) && !cart.some((l) => l.productId === p.id))
+    .slice(0, 12) : []), [data, tx.division, cart]);
   if (!biz.can('manage_sales')) return <NoAccess />;
   if (!data) return <LoadingView />;
   const customer = data.customers.find((c) => c.id === customerId);
@@ -110,11 +125,11 @@ export function PosScreen() {
   const paid = rowsToPayments(payments);
   const total = priced?.total ?? 0;
   const due = paid ? total - sumBy(paid, (p) => p.amount) - advance : 0;
-  const canCheckout = cart.length > 0 && !!priced && !!paid && due >= 0 && (due === 0 || !!customer || !!newCustomer);
+  const canCheckout = !!tx.division && cart.length > 0 && !!priced && !!paid && due >= 0 && (due === 0 || !!customer || !!newCustomer);
 
   const reset = () => {
     setCart([]); setCustomerId(null); setNewCustomer(null); setDiscount(''); setDelivery(''); setPayments([{ method: 'cash', amount: '' }]);
-    setUseAdvance(false); setOrderId(null); setDone(null); setErr(null); setStockProblem(null); op.renew(); numberRef.current = null;
+    setUseAdvance(false); setOrderId(null); setDone(null); setMixProblem(null); setErr(null); setStockProblem(null); op.renew(); numberRef.current = null;
   };
   const submit = async (allowNegativeStock = false) => {
     setConfirm(false);
@@ -124,7 +139,7 @@ export function PosScreen() {
     setStockProblem(null);
     const repo = await getBusinessRepository();
     if (numberRef.current?.op !== op.id) numberRef.current = { op: op.id, number: await repo.nextNumber(biz.business.invoicePrefix || 'NEH', 'sale') };
-    const r = await createSale(await biz.ctx(), {
+    const r = await createSale(await biz.ctx(tx.division), {
       opId: op.id, number: numberRef.current.number, date: todayEpochDay(), customerId: customer?.id ?? null, newCustomer,
       lines: cart.map(({ productId, qty, unitPaise, discountPaise, taxBps }) => ({ productId, qty, unitPaise, discountPaise, taxBps })),
       invoiceDiscountPaise: money0(discount) ?? 0, deliveryPaise: money0(delivery) ?? 0, payments: paid, advanceAppliedPaise: advance,
@@ -145,14 +160,20 @@ export function PosScreen() {
 
   if (done) {
     return (
-      <Screen title={t('nav_sell')} back={false}>
-        <InfoCard title={t('sale_done_title', { arg1: done.number })} body={t('sale_done_body', { arg1: f.money(done.total), arg2: f.money(done.due) })} icon="check-circle-outline" />
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: space.sm }}>
-          <Button mode="contained" icon="printer-outline" onPress={() => printInvoice('print')}>{t('action_print')}</Button>
-          <Button mode="outlined" icon="share-variant-outline" onPress={() => printInvoice('share')}>{t('action_share_pdf')}</Button>
-          <Button mode="outlined" icon="file-document-outline" onPress={() => router.push({ pathname: '/document/[id]', params: { id: done.id } })}>{t('action_view_invoice')}</Button>
+      <Screen title={t('nav_sell')} back={false} refreshable={false} footer={<PrimaryButton icon="plus" onPress={reset}>{t('action_new_sale')}</PrimaryButton>}>
+        <View style={{ alignItems: 'center', marginTop: space.lg }}>
+          <SuccessMark />
+          <Text variant="titleLarge" style={{ fontWeight: '800', textAlign: 'center' }}>{t('sale_done_title', { arg1: done.number })}</Text>
+          <Text variant="displaySmall" style={{ fontWeight: '800', marginTop: space.sm, fontVariant: ['tabular-nums'] }}>{f.money(done.total)}</Text>
+          {done.due > 0 ? <StatusChip label={`${t('label_balance_due')} ${f.money(done.due)}`} tone="warning" /> : <StatusChip label={t('label_paid_full')} tone="positive" />}
         </View>
-        <PrimaryButton icon="plus" onPress={reset}>{t('action_new_sale')}</PrimaryButton>
+        <View style={{ marginTop: space.lg }}>
+          <ActionBar actions={[
+            { key: 'print', icon: 'printer-outline', label: t('action_print'), primary: true, onPress: () => printInvoice('print') },
+            { key: 'share', icon: 'share-variant-outline', label: t('action_share_pdf'), onPress: () => printInvoice('share') },
+            { key: 'view', icon: 'file-document-outline', label: t('action_view_invoice'), onPress: () => router.push({ pathname: '/document/[id]', params: { id: done.id } }) },
+          ]} />
+        </View>
       </Screen>
     );
   }
@@ -160,17 +181,19 @@ export function PosScreen() {
   const line = editLine !== null ? cart[editLine] : null;
   return (
     <Screen title={t('nav_sell')} back={false}
-      actions={<Appbar.Action icon="history" onPress={() => router.push('/sales')} accessibilityLabel={t('sales_history')} />}
+      actions={<HeaderButton icon="history" onPress={() => router.push('/sales')} label={t('sales_history')} />}
       footer={cart.length ? (
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.md }}>
           <View style={{ flex: 1 }}>
-            <Text variant="labelMedium">{t('label_total')}</Text>
-            <Text variant="headlineSmall">{f.money(total)}</Text>
+            <Text variant="labelMedium" style={{ color: theme.colors.onSurfaceVariant }}>{t('pos_items_total', { arg1: cart.reduce((n, l) => n + l.qty, 0) })}</Text>
+            <Text variant="headlineSmall" style={{ fontWeight: '800', fontVariant: ['tabular-nums'] }}>{f.money(total)}</Text>
           </View>
-          <PrimaryButton icon="check" onPress={() => setConfirm(true)} disabled={!canCheckout} loading={saving}>{t('action_checkout')}</PrimaryButton>
+          <PrimaryButton icon="check" onPress={() => setConfirm(true)} disabled={!canCheckout} loading={saving} style={{ minWidth: 150 }}>{t('action_checkout')}</PrimaryButton>
         </View>
       ) : undefined}>
+      <DivisionPicker {...tx.picker} locked={cart.length > 0} onChange={(d) => { tx.setDivision(d); setUseAdvance(false); }} />
       <ErrorBanner message={et(err)} />
+      {mixProblem ? <Banner icon="alert-outline" tone="warning" text={mixProblem} /> : null}
       {stockProblem !== null ? (
         <Card>
           <Banner icon="alert-outline" tone="warning" text={t('error_stock_item', { arg1: stockProblem })} />
@@ -178,7 +201,7 @@ export function PosScreen() {
         </Card>
       ) : null}
       {orderId ? <Banner icon="truck-delivery-outline" text={t('pos_from_order', { arg1: data.order?.data.number ?? '' })} /> : null}
-      <Searchbar value={q} onChangeText={setQ} placeholder={t('pos_search')} icon="magnify"
+      <SearchField value={q} onChangeText={setQ} placeholder={t('pos_search')}
         onSubmitEditing={() => {
           const s = q.trim().toLowerCase();
           const exact = data.products.find((p) => p.data.barcode === q.trim() || p.data.sku.toLowerCase() === s);
@@ -189,35 +212,54 @@ export function PosScreen() {
         <Card flush>
           {results.map((p, i) => (
             <View key={p.id}>
-              {i ? <Divider /> : null}
-              <ListRow title={p.data.name} subtitle={`${p.data.sku ? `${p.data.sku} · ` : ''}${t('label_in_stock', { arg1: data.stock.get(p.id) ?? 0 })}`}
+              {i ? <Divider style={{ marginLeft: 68 }} /> : null}
+              <ListRow icon="plus" iconTone="positive" title={p.data.name} subtitle={`${p.data.sku ? `${p.data.sku} · ` : ''}${t('label_in_stock', { arg1: data.stock.get(p.id) ?? 0 })}`}
                 right={f.money(p.data.pricePaise)} tone={(data.stock.get(p.id) ?? 0) <= 0 ? 'negative' : undefined}
                 onPress={() => { add(p.id); setQ(''); }} />
             </View>
           ))}
         </Card>
+      ) : !q.trim() && quick.length ? (
+        <View>
+          <Text variant="labelLarge" style={{ color: theme.colors.onSurfaceVariant, marginBottom: space.sm }}>{t('pos_quick_add')}</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm }}>
+            {quick.map((p) => (
+              <PressableScale key={p.id} onPress={() => add(p.id)} scaleTo={0.94} accessibilityLabel={`${t('action_add')} ${p.data.name}`}
+                style={[styles.quick, { backgroundColor: theme.colors.surface, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0, shadowColor: theme.ext.shadow }, elevation[1]]}>
+                <View style={[styles.quickIcon, { backgroundColor: (p.division ? theme.ext.division[p.division] : theme.colors.secondary) + '18' }]}>
+                  <Icon source={p.data.ownership === 'second_hand' ? 'recycle' : p.data.ownership === 'consignment' ? 'handshake-outline' : 'sofa-outline'} size={20}
+                    color={p.division ? theme.ext.division[p.division] : theme.colors.secondary} />
+                </View>
+                <Text variant="labelLarge" numberOfLines={2} style={{ marginTop: space.sm, fontWeight: '700' }}>{p.data.name}</Text>
+                <Text variant="labelMedium" style={{ color: theme.colors.secondary, fontWeight: '700', marginTop: 2 }}>{f.money(p.data.pricePaise)}</Text>
+              </PressableScale>
+            ))}
+          </ScrollView>
+        </View>
       ) : null}
 
-      {cart.length === 0 ? <Banner icon="cart-outline" text={t('pos_empty')} /> : (
-        <Card title={t('pos_cart', { arg1: cart.length })}>
+      {cart.length === 0 ? <EmptyState title={t('pos_empty_title')} body={t('pos_empty')} icon="cart-outline" /> : (
+        <Card title={t('pos_cart', { arg1: cart.length })} right={<Button compact textColor={theme.colors.error} onPress={() => setCart([])}>{t('action_clear')}</Button>}>
           {cart.map((l, i) => {
             const pl = priced?.lines[i];
             return (
-              <View key={l.productId}>
-                {i ? <Divider /> : null}
+              <FadeInItem key={l.productId} index={i}>
+                {i ? <Divider style={{ marginVertical: space.xs }} /> : null}
                 <View style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: space.xs }}>
                   <View style={{ flex: 1 }}>
-                    <Text variant="titleSmall" onPress={() => setEditLine(i)}>{l.name}</Text>
-                    <Text variant="bodySmall" onPress={() => setEditLine(i)}>
+                    <Text variant="titleSmall" style={{ fontWeight: '700' }} onPress={() => setEditLine(i)}>{l.name}</Text>
+                    <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }} onPress={() => setEditLine(i)}>
                       {f.money(l.unitPaise)}{l.discountPaise ? ` − ${f.money(l.discountPaise)}` : ''}{l.taxBps ? ` · ${t('field_gst')} ${taxLabel(l.taxBps)}` : ''}
                       {l.qty > l.stock ? ` · ${t('label_in_stock', { arg1: l.stock })}` : ''}
                     </Text>
                   </View>
-                  <QtyStepper value={l.qty} onChange={(n) => setCart(cart.map((x, j) => (j === i ? { ...x, qty: n } : x)))} />
-                  <Text variant="titleSmall" style={{ minWidth: 80, textAlign: 'right' }}>{pl ? f.money(pl.net + pl.tax) : '—'}</Text>
-                  <IconButton icon="close" size={18} onPress={() => setCart(cart.filter((_, j) => j !== i))} accessibilityLabel={t('action_remove')} />
+                  <IconButton icon="close" size={16} onPress={() => setCart(cart.filter((_, j) => j !== i))} accessibilityLabel={t('action_remove')} />
                 </View>
-              </View>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <QtyStepper value={l.qty} onChange={(n) => setCart(cart.map((x, j) => (j === i ? { ...x, qty: n } : x)))} />
+                  <Text variant="titleMedium" style={{ flex: 1, textAlign: 'right', fontWeight: '800', fontVariant: ['tabular-nums'] }}>{pl ? f.money(pl.net + pl.tax) : '—'}</Text>
+                </View>
+              </FadeInItem>
             );
           })}
         </Card>
@@ -255,7 +297,7 @@ export function PosScreen() {
       {cart.length ? (
         <Card title={t('label_payment')}>
           <PaymentsEditor rows={payments} onChange={setPayments} total={total - advance} />
-          {due > 0 && !customer && !newCustomer ? <Text style={{ color: 'red' }}>{t('error_customer_required')}</Text> : null}
+          {due > 0 && !customer && !newCustomer ? <Text style={{ color: theme.colors.error }}>{t('error_customer_required')}</Text> : null}
         </Card>
       ) : null}
 
@@ -310,3 +352,8 @@ function LineEditor({ line, onDone, onCancel }: { line: Line; onDone: (l: Line) 
     </>
   );
 }
+
+const styles = StyleSheet.create({
+  quick: { width: 132, borderRadius: radius.md, padding: space.md },
+  quickIcon: { width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
+});

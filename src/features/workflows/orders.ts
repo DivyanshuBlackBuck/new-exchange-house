@@ -2,8 +2,8 @@ import { type OrderData, type OrderStatus, ORDER_STATUSES } from '@/features/doc
 import { can, canEditRecord } from '@/types/roles';
 import { newId } from '@/utils/ids';
 import { validators } from '@/utils/validators';
-import { nextRecord } from './catalog';
-import { type Ctx, Invalid, checkText, deny, run } from './context';
+import { divisionOfProduct, nextRecord } from './catalog';
+import { type Ctx, Invalid, assertDivision, checkText, deny, run, txDivision } from './context';
 
 export function validateOrder(d: OrderData) {
   checkText('name', d.name, 120, true);
@@ -33,6 +33,9 @@ export function saveOrder(ctx: Ctx, opId: string, id: string | null, data: Order
     validateOrder(d);
     const existing = id ? await ctx.repo.getRecord<'order'>(id) : null;
     if (existing) d.saleId = existing.data.saleId;
+    // An order belongs to one division for life; all its items must be that division's stock.
+    d.division = existing ? assertDivision(ctx, existing.data.division ?? null) : txDivision(ctx);
+    for (const i of d.items) if ((await divisionOfProduct(ctx, i.productId)) !== d.division) throw new Invalid('items', 'wrong_division');
     const rid = existing?.id ?? newId();
     await ctx.repo.commit({
       opId, businessId: ctx.businessId, userId: ctx.uid, action: existing ? 'order.update' : 'order.create',
@@ -49,6 +52,7 @@ export function setOrderStatus(ctx: Ctx, opId: string, id: string, status: Order
     const o = await ctx.repo.getRecord<'order'>(id);
     if (!o || o.kind !== 'order') throw new Invalid('order', 'required');
     if (!ORDER_STATUSES.includes(status)) throw new Invalid('status', 'invalid_format');
+    assertDivision(ctx, o.data.division ?? null);
     await ctx.repo.commit({
       opId, businessId: ctx.businessId, userId: ctx.uid, action: 'order.status',
       records: [nextRecord(ctx, 'order', id, { ...o.data, status }, o.active, o)],

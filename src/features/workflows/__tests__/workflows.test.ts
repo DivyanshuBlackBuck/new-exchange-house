@@ -260,21 +260,22 @@ describe('sales / POS', () => {
 describe('second-hand purchase and resale', () => {
   it('used item is shop inventory at full cost; resale profit = price − total cost', async () => {
     const t = await setup();
-    const r = must(await createSecondHandPurchase(t.ctx, {
+    const r = must(await createSecondHandPurchase(t.old, {
       opId: t.opId(), date: TODAY, number: 'SH-1', sellerId: null, newSeller: { name: 'Ramesh', phone: '9123456780', address: 'Old City' }, sellerIdRef: '1234',
-      product: { name: 'Teak wardrobe', categoryId: null, condition: 'good', description: '', pricePaise: rs(9_000), taxBps: 0 },
-      purchasePaise: rs(5_000), repairPaise: rs(700), transportPaise: rs(300), loadingPaise: rs(0), otherPaise: rs(0), payments: cash(4_000),
+      items: [{ name: 'Teak wardrobe', categoryId: null, condition: 'good', description: '', pricePaise: rs(9_000), taxBps: 0,
+        purchasePaise: rs(5_000), repairPaise: rs(700), transportPaise: rs(300), loadingPaise: rs(0), otherPaise: rs(0) }],
+      payments: cash(4_000),
     }));
     expect(r.totalCost).toBe(rs(6_000));
     expect((await t.pos()).inventoryValue).toBe(rs(6_000));
     expect((await t.pos()).payables).toBe(rs(2_000)); // owed to the seller
     expect((await t.pnl()).netProfit).toBe(0); // repair & transport are capitalised, not expensed
-    must(await createSale(t.ctx, { opId: t.opId(), number: 'S', date: TODAY, customerId: null, lines: [line(r.productId, 1, 9_000)], invoiceDiscountPaise: 0, deliveryPaise: 0, payments: cash(9_000) }));
+    must(await createSale(t.old, { opId: t.opId(), number: 'S', date: TODAY, customerId: null, lines: [line(r.productId, 1, 9_000)], invoiceDiscountPaise: 0, deliveryPaise: 0, payments: cash(9_000) }));
     const pnl = await t.pnl();
     expect(pnl.grossProfit).toBe(rs(3_000));
     expect(pnl.consignmentCommission).toBe(0); // kept separate from consignment
     expect((await t.pos()).inventoryValue).toBe(0);
-    const v = await voidDocument(t.ctx, { opId: t.opId(), documentId: r.id, reason: 'x' });
+    const v = await voidDocument(t.old, { opId: t.opId(), documentId: r.id, reason: 'x' });
     expect(v.ok || v.error.reason).toBe('insufficient_stock'); // already sold: cannot cancel the purchase
   });
 });
@@ -444,7 +445,7 @@ describe('dues allocation', () => {
 });
 
 describe('posting rules: new events stay balanced', () => {
-  const meta = { id: 'x', businessId: 'b', branchId: 'main', date: TODAY, createdBy: 'u', createdAtMillis: 1 };
+  const meta = { id: 'x', businessId: 'b', branchId: 'main', division: 'NEW' as const, date: TODAY, createdBy: 'u', createdAtMillis: 1 };
   it('rejects broken input', () => {
     expect(() => PostingRules.stockAdjustment(meta, { productId: 'p', value: 0, reason: 'count' })).toThrow();
     expect(() => PostingRules.saleReturn(meta, { customerId: null, items: [{ kind: 'owned', amount: 100, cost: 50 }], refunds: [] })).toThrow();

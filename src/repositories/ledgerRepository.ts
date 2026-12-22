@@ -1,12 +1,12 @@
 import { type SqlDb, dbEvents } from '@/database/db';
 import { ledgerDao, type SyncOpRow } from '@/database/ledgerDao';
 import { AUDIT_LOGS, JOURNAL_ENTRIES, entryToDto, type AuditLogDto } from '@/firebase/dtos';
-import { type JournalEntry, type EntryType, accountByCode, isEntryType, validateEntry } from '@/features/accounting/ledger';
+import { type Division, type DivisionScope, type JournalEntry, type EntryType, accountByCode, isDivisionScope, isEntryType, validateEntry } from '@/features/accounting/ledger';
 import type { AccountNet } from '@/features/accounting/calculator';
 import { newId } from '@/utils/ids';
 import type { DateRange, EpochDay } from '@/utils/dates';
 
-export interface RecentEntry { id: string; type: EntryType; date: EpochDay; amount: number; narration: string; isReversed: boolean }
+export interface RecentEntry { id: string; type: EntryType; date: EpochDay; amount: number; narration: string; isReversed: boolean; division: DivisionScope | null }
 
 const MIN_DAY = -1_000_000, MAX_DAY = 1_000_000;
 
@@ -50,12 +50,13 @@ export function createLedgerRepository(db: SqlDb, requestSync: SyncRequester, no
       requestSync(entry.businessId);
     },
 
-    async nets(businessId: string, range: DateRange | null, upTo: EpochDay | null, createdBy: string | null): Promise<AccountNet[]> {
-      return toNets(await ledgerDao.nets(db, businessId, range?.start ?? MIN_DAY, range?.end ?? upTo ?? MAX_DAY, createdBy));
+    /** `division` null = combined (whole business); NEW / OLD = that division's books only. */
+    async nets(businessId: string, range: DateRange | null, upTo: EpochDay | null, createdBy: string | null, division: Division | null = null): Promise<AccountNet[]> {
+      return toNets(await ledgerDao.nets(db, businessId, range?.start ?? MIN_DAY, range?.end ?? upTo ?? MAX_DAY, createdBy, division));
     },
-    async dailyNets(businessId: string, range: DateRange, createdBy: string | null): Promise<Map<EpochDay, AccountNet[]>> {
+    async dailyNets(businessId: string, range: DateRange, createdBy: string | null, division: Division | null = null): Promise<Map<EpochDay, AccountNet[]>> {
       const m = new Map<EpochDay, AccountNet[]>();
-      for (const r of await ledgerDao.dailyNets(db, businessId, range.start, range.end, createdBy)) {
+      for (const r of await ledgerDao.dailyNets(db, businessId, range.start, range.end, createdBy, division)) {
         const account = accountByCode(r.accountCode);
         if (!account) continue;
         if (!m.has(r.entryEpochDay)) m.set(r.entryEpochDay, []);
@@ -63,21 +64,22 @@ export function createLedgerRepository(db: SqlDb, requestSync: SyncRequester, no
       }
       return m;
     },
-    async amountByType(businessId: string, range: DateRange, createdBy: string | null): Promise<Partial<Record<EntryType, number>>> {
+    async amountByType(businessId: string, range: DateRange, createdBy: string | null, division: Division | null = null): Promise<Partial<Record<EntryType, number>>> {
       const out: Partial<Record<EntryType, number>> = {};
-      for (const r of await ledgerDao.amountByType(db, businessId, range.start, range.end, createdBy)) {
+      for (const r of await ledgerDao.amountByType(db, businessId, range.start, range.end, createdBy, division)) {
         if (isEntryType(r.type)) out[r.type] = r.amountPaise;
       }
       return out;
     },
-    moneyReceived: (businessId: string, range: DateRange, createdBy: string | null) =>
-      ledgerDao.moneyReceived(db, businessId, range.start, range.end, createdBy),
-    entryCount: (businessId: string, range: DateRange, createdBy: string | null) =>
-      ledgerDao.entryCount(db, businessId, range.start, range.end, createdBy),
-    async recent(businessId: string, limit: number, createdBy: string | null): Promise<RecentEntry[]> {
-      return (await ledgerDao.recent(db, businessId, limit, createdBy)).flatMap((r) =>
+    moneyReceived: (businessId: string, range: DateRange, createdBy: string | null, division: Division | null = null) =>
+      ledgerDao.moneyReceived(db, businessId, range.start, range.end, createdBy, division),
+    entryCount: (businessId: string, range: DateRange, createdBy: string | null, division: Division | null = null) =>
+      ledgerDao.entryCount(db, businessId, range.start, range.end, createdBy, division),
+    async recent(businessId: string, limit: number, createdBy: string | null, division: Division | null = null): Promise<RecentEntry[]> {
+      return (await ledgerDao.recent(db, businessId, limit, createdBy, division)).flatMap((r) =>
         isEntryType(r.type)
-          ? [{ id: r.id, type: r.type, date: r.entryEpochDay, amount: r.amountPaise, narration: r.narration, isReversed: !!r.reversed }]
+          ? [{ id: r.id, type: r.type, date: r.entryEpochDay, amount: r.amountPaise, narration: r.narration, isReversed: !!r.reversed,
+              division: (isDivisionScope(r.divisionId) ? r.divisionId : null) }]
           : [],
       );
     },
