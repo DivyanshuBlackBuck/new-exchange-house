@@ -1,14 +1,14 @@
+import { useLocalName } from '@/localization/dynamic';
 import React, { useState } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Card, ChipTabs, ListRow, NoAccess, RangeFilter, Screen, rangeOf, useFmt, type RangePreset, HeaderButton, Banner, SummaryStrip,
+  Card, ChipTabs, ListRow, NoAccess, RangeFilter, Screen, rangeOf, useFmt, type RangePreset, DEFAULT_RANGE_PRESET, HeaderButton, Banner, SummaryStrip,
 } from '@/components/kit';
 import { EmptyState, LoadingView } from '@/components/ui';
 import { useBiz } from '@/hooks/useBiz';
-import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository, getLedgerRepository } from '@/repositories';
 import {
@@ -21,7 +21,7 @@ import { shareCsv, sharePdf } from '@/services/files';
 import { csvMoney } from '@/utils/csv';
 import type { DateRange } from '@/utils/dates';
 import type { Paise } from '@/utils/money';
-import { radius, space, useAppTheme } from '@/theme/theme';
+import { radius, space, useAppTheme, tracking } from '@/theme/theme';
 import { AreaChart, BarChart, DonutChart, Legend, Meter, type Series, type Slice } from '@/components/charts';
 import { Rise } from '@/components/motion';
 import { formatCompact } from '@/utils/money';
@@ -58,9 +58,9 @@ export function ReportsScreen() {
     <Screen title={t('reports_title')} subtitle={t('reports_subtitle')}>
       {REPORT_GROUPS.map((g, gi) => (
         <Rise key={g.key} order={gi}>
-          <Text variant="titleMedium" style={{ color: theme.colors.onBackground, fontWeight: '800', letterSpacing: -0.2, marginTop: space.sm, marginBottom: space.sm }}>{t(g.title)}</Text>
+          <Text variant="titleMedium" style={{ color: theme.colors.onBackground, fontWeight: '800', letterSpacing: tracking(-0.2), marginTop: space.sm, marginBottom: space.sm }}>{t(g.title)}</Text>
           <Card flush>
-            {REPORTS.filter((r) => (g.types as readonly string[]).includes(r.type) && (r.type !== 'second_hand' || biz.allowed.includes('OLD'))).map((r, i) => (
+            {REPORTS.filter((r) => (g.types as readonly string[]).includes(r.type) && (r.type !== 'second_hand' || (biz.allowed.includes('OLD') && biz.division !== 'NEW'))).map((r, i) => (
               <View key={r.type}>
                 {i > 0 ? <View style={{ height: StyleSheet.hairlineWidth, marginLeft: 68, backgroundColor: theme.colors.outlineVariant }} /> : null}
                 <ListRow icon={r.icon} iconTone={g.tone} title={t(`report_${r.type}`)} subtitle={t(`report_${r.type}_sub`)} onPress={() => router.push({ pathname: '/report', params: { type: r.type } })} />
@@ -73,7 +73,7 @@ export function ReportsScreen() {
   );
 }
 
-type Visual =
+export type Visual =
   | { kind: 'bars' | 'area'; labels: string[]; series: Series[] }
   | { kind: 'ranked'; items: { label: string; value: number; display: string }[]; color: string }
   | { kind: 'donut'; slices: Slice[]; center: string; caption: string };
@@ -87,6 +87,7 @@ interface Table {
 const PALETTE_SIZE = 5;
 
 export function ReportScreen() {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const theme = useAppTheme();
   const f = useFmt();
@@ -94,10 +95,10 @@ export function ReportScreen() {
   const cat = useCategoryName();
   const { type } = useLocalSearchParams<{ type: ReportType }>();
   const meta = REPORTS.find((r) => r.type === type) ?? REPORTS[0];
-  const [preset, setPreset] = useState<RangePreset>('month');
-  const [range, setRange] = useState<DateRange>(rangeOf('month'));
+  const [preset, setPreset] = useState<RangePreset>(DEFAULT_RANGE_PRESET);
+  const [range, setRange] = useState<DateRange>(rangeOf(DEFAULT_RANGE_PRESET));
   const [group, setGroup] = useState<GroupBy>('day');
-  const allowed = (type === 'stock' ? biz.can('view_inventory') : biz.can('view_reports')) && (type !== 'second_hand' || biz.allowed.includes('OLD'));
+  const allowed = (type === 'stock' ? biz.can('view_inventory') : biz.can('view_reports')) && (type !== 'second_hand' || (biz.allowed.includes('OLD') && biz.division !== 'NEW'));
   const dv = biz.division;
   const { data } = useLive(async (): Promise<Table> => {
     const repo = await getBusinessRepository();
@@ -122,24 +123,27 @@ export function ReportScreen() {
       case 'items': {
         const r = await itemSales(repo, biz.bid, range, dv);
         const cols = [t('field_item'), t('field_qty'), t('field_amount')];
-        return { columns: cols.map((label, i) => ({ label, right: i > 0 })), rows: r.map((x) => [x.name, String(x.qty), m(x.amount)]), totals: null,
+        return { columns: cols.map((label, i) => ({ label, right: i > 0 })), rows: r.map((x) => [ln(x.name), String(x.qty), m(x.amount)]), totals: null,
           csv: [cols, ...r.map((x) => [x.name, x.qty, c(x.amount)])],
-          visual: { kind: 'ranked', color: chart[0], items: r.slice(0, 6).map((x) => ({ label: x.name, value: x.amount, display: `${formatCompact(x.amount)} · ${x.qty}` })) } };
+          visual: { kind: 'ranked', color: chart[0], items: r.slice(0, 6).map((x) => ({ label: ln(x.name), value: x.amount, display: `${formatCompact(x.amount)} · ${x.qty}` })) } };
       }
       case 'purchases': {
         const r = await purchaseReport(repo, biz.bid, range, group, dv);
-        const cols = [t('label_period'), t('label_bills'), t('label_goods'), t('field_extra_costs'), t('field_gst'), t('ownership_second_hand'), t('label_returns'), t('label_total')];
+        // New furniture mode: no second-hand column, series or figure at all.
+        const sh = dv !== 'NEW';
+        const keep = <T,>(a: T[]) => (sh ? a : a.filter((_, i) => i !== 5));
+        const cols = keep([t('label_period'), t('label_bills'), t('label_goods'), t('field_extra_costs'), t('field_gst'), t('ownership_second_hand'), t('label_returns'), t('label_total')]);
         return {
           columns: cols.map((label, i) => ({ label, right: i > 0 })),
-          rows: r.rows.map((x) => [x.period, String(x.bills), m(x.goods), m(x.extra), m(x.tax), m(x.secondHand), m(x.returns), m(x.total)]),
-          totals: [t('label_total'), String(r.totals.bills), m(r.totals.goods), m(r.totals.extra), m(r.totals.tax), m(r.totals.secondHand), m(r.totals.returns), m(r.totals.total)],
-          csv: [cols, ...r.rows.map((x) => [x.period, x.bills, c(x.goods), c(x.extra), c(x.tax), c(x.secondHand), c(x.returns), c(x.total)])],
+          rows: r.rows.map((x) => keep([x.period, String(x.bills), m(x.goods), m(x.extra), m(x.tax), m(x.secondHand), m(x.returns), m(x.total)])),
+          totals: keep([t('label_total'), String(r.totals.bills), m(r.totals.goods), m(r.totals.extra), m(r.totals.tax), m(r.totals.secondHand), m(r.totals.returns), m(r.totals.total)]),
+          csv: [cols, ...r.rows.map((x) => keep<string | number>([x.period, x.bills, c(x.goods), c(x.extra), c(x.tax), c(x.secondHand), c(x.returns), c(x.total)]))],
           visual: { kind: 'bars', labels: r.rows.map((x) => x.period), series: [
-            { key: 'g', label: t('ownership_new'), color: chart[1], values: r.rows.map((x) => Math.max(0, x.total - x.secondHand)) },
-            { key: 'sh', label: t('ownership_second_hand'), color: theme.ext.division.OLD, values: r.rows.map((x) => Math.max(0, x.secondHand)) },
+            { key: 'g', label: dv === 'OLD' ? t('label_goods') : t('ownership_new'), color: chart[1], values: r.rows.map((x) => Math.max(0, x.total - x.secondHand)) },
+            ...(sh ? [{ key: 'sh', label: t('ownership_second_hand'), color: theme.ext.division.OLD, values: r.rows.map((x) => Math.max(0, x.secondHand)) }] : []),
           ] },
           highlights: [{ label: t('label_total'), value: formatCompact(r.totals.total) }, { label: t('label_bills'), value: String(r.totals.bills) },
-            { label: t('ownership_second_hand'), value: formatCompact(r.totals.secondHand) }],
+            ...(sh ? [{ label: t('ownership_second_hand'), value: formatCompact(r.totals.secondHand) }] : [])],
         };
       }
       case 'expenses': {
@@ -178,14 +182,14 @@ export function ReportScreen() {
         const cols = [t('field_item'), t('field_sku'), t('field_qty'), ...(costs ? [t('field_purchase_price'), t('label_value')] : []), t('field_selling_price')];
         return {
           columns: cols.map((label, i) => ({ label, right: i > 1 })),
-          rows: rows.map((x) => [`${x.name}${x.low ? ' ⚠' : ''}`, x.sku, String(x.qty), ...(costs ? [m(x.unitCost), m(x.value)] : []), m(x.price)]),
+          rows: rows.map((x) => [`${ln(x.name)}${x.low ? ' ⚠' : ''}`, x.sku, String(x.qty), ...(costs ? [m(x.unitCost), m(x.value)] : []), m(x.price)]),
           totals: [t('label_total'), '', String(r.totalQty), ...(costs ? ['', m(r.totalValue)] : []), m(r.retailValue)],
           csv: [cols, ...rows.map((x) => [x.name, x.sku, x.qty, ...(costs ? [c(x.unitCost), c(x.value)] : []), c(x.price)])],
           note: t('report_stock_note', { arg1: r.lowCount }),
           highlights: [{ label: t('metric_units_in_stock'), value: String(r.totalQty) }, ...(costs ? [{ label: t('label_value'), value: formatCompact(r.totalValue) }] : []),
             { label: t('filter_low_stock'), value: String(r.lowCount), tone: r.lowCount ? 'warning' as const : undefined }],
           visual: { kind: 'ranked', color: chart[1], items: [...rows].sort((a, b) => (costs ? b.value - a.value : b.qty - a.qty)).slice(0, 6)
-            .map((x) => ({ label: x.name, value: costs ? x.value : x.qty, display: costs ? formatCompact(x.value) : String(x.qty) })) },
+            .map((x) => ({ label: ln(x.name), value: costs ? x.value : x.qty, display: costs ? formatCompact(x.value) : String(x.qty) })) },
         };
       }
       case 'customer_dues':
@@ -224,7 +228,7 @@ export function ReportScreen() {
         // margin of unsold items is shown separately and never added to profit.
         const r = await secondHandReport(repo, biz.bid, range);
         const cols = [t('field_item'), t('field_date'), t('field_purchase_price'), t('label_refurbishment'), t('label_total_cost'), t('label_sold_for'), t('label_profit'), t('label_estimated_margin')];
-        const row = (x: (typeof r.rows)[number], fmt: (v: Paise) => string) => [x.name, f.day(x.boughtOn), fmt(x.purchase), fmt(x.refurbishment), fmt(x.cost),
+        const row = (x: (typeof r.rows)[number], fmt: (v: Paise) => string) => [ln(x.name), f.day(x.boughtOn), fmt(x.purchase), fmt(x.refurbishment), fmt(x.cost),
           x.soldFor === null ? t('status_unsold') : fmt(x.soldFor), x.profit === null ? '—' : fmt(x.profit), x.estimatedMargin === null ? '—' : fmt(x.estimatedMargin)];
         return { columns: cols.map((label, i) => ({ label, right: i > 1 })),
           rows: r.rows.map((x) => row(x, m)),
@@ -254,7 +258,6 @@ export function ReportScreen() {
       <HeaderButton icon="file-delimited-outline" onPress={() => shareCsv(`${meta.type}-report`, data.csv)} label={t('action_export_csv')} />
       <HeaderButton icon="file-pdf-box" onPress={() => sharePdf(`${meta.type}-report`, reportHtml(biz.business, title, subtitle, data.columns, data.rows, data.totals, t))} label={t('action_export_pdf')} />
     </> : null}>
-      {type !== 'second_hand' ? <DivisionBar /> : null}
       {'ranged' in meta && meta.ranged ? <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); setGroup(p === 'year' ? 'month' : group); }} /> : null}
       {'grouped' in meta && meta.grouped ? (
         <ChipTabs value={group} onChange={setGroup} options={[{ value: 'day', label: t('group_day') }, { value: 'month', label: t('group_month') }, { value: 'year', label: t('group_year') }]} />
@@ -292,7 +295,7 @@ export function ReportScreen() {
 }
 
 /** The chart for a report (same figures as the table). */
-function ReportVisual({ v, title }: { v: Visual; title: string }) {
+export function ReportVisual({ v, title }: { v: Visual; title: string }) {
   const theme = useAppTheme();
   if (v.kind === 'bars' || v.kind === 'area') {
     const labels = v.labels.length > 12 ? v.labels.map((l, i) => (i % Math.ceil(v.labels.length / 8) === 0 ? l : '')) : v.labels;

@@ -3,6 +3,10 @@ import type { Division } from '@/features/accounting/ledger';
 
 export interface AuthUser { uid: string; email: string; displayName: string | null; emailVerified: boolean }
 export interface UserProfile { uid: string; email: string; displayName: string; phone: string; activeBusinessId: string | null }
+/** App-wide furniture mode the owner picks in Settings: New only, Old only, or both (Combined). */
+export type FurnitureMode = 'ALL' | 'NEW' | 'OLD';
+export const FURNITURE_MODES: FurnitureMode[] = ['ALL', 'NEW', 'OLD'];
+
 export interface Business {
   id: string; name: string; ownerUid: string; address: string; phone: string; email: string; gstin: string;
   currency: 'INR'; invoicePrefix: string; lowStockThreshold: number;
@@ -12,6 +16,8 @@ export interface Business {
   invoiceNote: string;
   /** Shown on invoices so customers can pay by UPI. */
   upiId: string;
+  /** Which furniture the whole app shows and works with. Missing in Firestore = Combined. */
+  furnitureMode: FurnitureMode;
 }
 export interface Member {
   uid: string; businessId: string; role: Role; displayName: string; email: string; active: boolean; joinedAtMillis: number | null;

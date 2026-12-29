@@ -1,20 +1,19 @@
 import React, { useMemo, useState } from 'react';
 import { FlatList, Linking, StyleSheet, View } from 'react-native';
-import { Button, Chip, Text, TouchableRipple } from 'react-native-paper';
+import { Button, Chip, IconButton, Text, TouchableRipple } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, KV, ListCard, ListRow, NoAccess, PaymentsEditor, PickerDialog, Screen, SelectField, money0, rowsToPayments, toInput, useFmt, useSnack, type PaymentRow, Fab, SearchField, HeaderButton, GroupedItem, SummaryStrip, ActionBar, Avatar,
+  Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, KV, ListCard, ListRow, NoAccess, PaymentsEditor, PickerDialog, Screen, SelectField, money0, rowsToPayments, toInput, useFmt, useSnack, type PaymentRow, Fab, SearchField, HeaderButton, SummaryStrip, ActionBar, Avatar, StatusChip,
 } from '@/components/kit';
 import { ConfirmDialog, EmptyState, ErrorBanner, Field, InfoCard, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
 import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
-import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository } from '@/repositories';
-import { type PartyData, type PartyKind, type PartyRole, PARTY_KINDS, PARTY_ROLES, partyRoles } from '@/features/documents/types';
+import { type DocType, type PartyData, type PartyKind, type PartyRole, PARTY_KINDS, PARTY_ROLES, partyRoles } from '@/features/documents/types';
 import { ACCOUNTS, accountByCode, type Division } from '@/features/accounting/ledger';
 import { balances } from '@/features/workflows/balances';
-import { emptyParty, saveParty, setRecordActive } from '@/features/workflows/catalog';
+import { archiveParty, emptyParty, saveParty, setRecordActive } from '@/features/workflows/catalog';
 import { receivePayment, refundCustomer, takeAdvance } from '@/features/workflows/sales';
 import { paySupplier } from '@/features/workflows/purchases';
 import { payOwner } from '@/features/workflows/consignment';
@@ -26,7 +25,8 @@ import { AppError } from '@/types/models';
 import { todayEpochDay } from '@/utils/dates';
 import { csvMoney } from '@/utils/csv';
 import { type Paise, runningTotals, sumBy } from '@/utils/money';
-import { radius, space, useAppTheme } from '@/theme/theme';
+import { elevation, radius, space, useAppTheme } from '@/theme/theme';
+import { FadeInItem, PressableScale } from '@/components/motion';
 import { Meter } from '@/components/charts';
 
 const kindIcon: Record<PartyKind, string> = { customer: 'account-outline', supplier: 'truck-outline', seller: 'account-arrow-right-outline', owner: 'handshake-outline' };
@@ -36,63 +36,164 @@ const roleOfKind: Record<PartyKind, PartyRole> = { customer: 'customer', supplie
 const hasKind = (d: PartyData, k: PartyKind) => partyRoles(d).includes(roleOfKind[k]) || (k === 'supplier' && partyRoles(d).includes('repair_vendor'));
 const accountOf = (k: PartyKind) => (k === 'customer' ? 'RECEIVABLES' : k === 'owner' ? 'OWNER_PAYABLE' : 'PAYABLES') as 'RECEIVABLES' | 'OWNER_PAYABLE' | 'PAYABLES';
 
+/** Documents that make up a party's business with us (+), and what reduces it (−). */
+const TRADE: Record<PartyKind, { plus: DocType[]; minus: DocType[] }> = {
+  customer: { plus: ['sale'], minus: ['sale_return'] },
+  supplier: { plus: ['purchase', 'refurbishment'], minus: ['purchase_return'] },
+  seller: { plus: ['second_hand_purchase'], minus: [] },
+  owner: { plus: [], minus: [] },
+};
+type PartyFilter = 'all' | 'due' | 'settled';
+
+/**
+ * Parties: customers / suppliers / sellers / consignment owners. Each party is its own card with
+ * phone, total business (in the current furniture mode), paid, outstanding and status, plus Edit and
+ * Delete (archive). Separate figure cards on top; search by name or phone; balance filters.
+ */
 export function PartiesScreen() {
   const { t } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
+  const et = useErrorText();
+  const op = useOperationId();
+  const [snack, show] = useSnack();
   const params = useLocalSearchParams<{ kind?: PartyKind }>();
   const [kind, setKind] = useState<PartyKind>(params.kind ?? 'customer');
+  // Sellers are people we buy second-hand items from: not part of the New furniture mode.
+  const kinds = PARTY_KINDS.filter((k) => !(k === 'seller' && biz.division === 'NEW'));
+  if (!kinds.includes(kind)) setKind('customer');
   const [q, setQ] = useState('');
-  const [onlyDue, setOnlyDue] = useState(false);
+  const [filter, setFilter] = useState<PartyFilter>('all');
+  const [remove, setRemove] = useState<{ id: string; name: string } | null>(null);
+  const [err, setErr] = useState<AppError | null>(null);
   const { data } = useLive(async () => {
     const repo = await getBusinessRepository();
     const parties = (await repo.listRecords(biz.bid, 'party')).filter((p) => hasKind(p.data, kind));
     const bal = await balances.allParties(repo, biz.bid, accountOf(kind), biz.division);
-    return { parties, bal };
+    // Total business per party in the current furniture mode (cancelled documents left out).
+    const trade = new Map<string, Paise>();
+    const { plus, minus } = TRADE[kind];
+    if (plus.length) {
+      for (const d of await repo.listDocuments(biz.bid, { types: [...plus, ...minus], division: biz.division })) {
+        if (d.voided || !d.partyId) continue;
+        trade.set(d.partyId, (trade.get(d.partyId) ?? 0) + (minus.includes(d.docType) ? -1 : 1) * docTotal(d));
+      }
+    }
+    return { parties, bal, trade };
   }, [biz.bid, kind, biz.division]);
   const rows = useMemo(() => {
     const s = q.trim().toLowerCase();
-    return (data?.parties ?? []).filter((p) => p.active && (!s || `${p.data.name} ${p.data.phone}`.toLowerCase().includes(s)) && (!onlyDue || (data?.bal.get(p.id) ?? 0) !== 0));
-  }, [data, q, onlyDue]);
+    return (data?.parties ?? []).filter((p) => {
+      const b = data?.bal.get(p.id) ?? 0;
+      return p.active && (!s || `${p.data.name} ${p.data.phone}`.toLowerCase().includes(s))
+        && (filter === 'all' || (filter === 'due' ? b !== 0 : b === 0));
+    });
+  }, [data, q, filter]);
   if (!biz.can('manage_customers') && !biz.can('manage_purchases') && !biz.can('view_financial_summary')) return <NoAccess />;
   const showBal = biz.can('view_financial_summary') || (kind === 'customer' && biz.can('receive_payments')) || ((kind === 'supplier' || kind === 'seller') && biz.can('manage_purchases'));
-  const total = sumBy(rows, (p) => Math.max(0, data?.bal.get(p.id) ?? 0));
+  const all = (data?.parties ?? []).filter((p) => p.active);
+  const outstanding = sumBy(all, (p) => Math.max(0, data?.bal.get(p.id) ?? 0));
+  const doRemove = async () => {
+    const x = remove;
+    setRemove(null);
+    if (!x) return;
+    setErr(null);
+    const r = await archiveParty(await biz.ctx(), op.id, x.id);
+    op.renew();
+    if (r.ok) show(t('party_deleted', { arg1: x.name })); else setErr(r.error);
+  };
+  const owesLabel = kind === 'customer' ? t('label_to_receive') : t('label_to_pay');
   return (
     <Screen title={t('nav_parties')} back={false} scroll={false}
       fab={<Fab icon="account-plus-outline" label={t(`action_add_${kind}`)} onPress={() => router.push({ pathname: '/party-edit', params: { kind } })} />}>
       {!data ? <LoadingView /> : (
-        <FlatList data={rows} keyExtractor={(p) => p.id} contentContainerStyle={{ paddingHorizontal: space.lg, paddingBottom: 120 }}
+        <FlatList data={rows} keyExtractor={(p) => p.id} contentContainerStyle={{ paddingHorizontal: space.lg, paddingBottom: 140, gap: space.sm }}
           ListHeaderComponent={
-            <View style={{ gap: space.md, marginBottom: space.md }}>
-              <ChipTabs value={kind} onChange={setKind} options={PARTY_KINDS.map((k) => ({ value: k, label: t(`party_${k}_plural`), icon: kindIcon[k] }))} />
-              <DivisionBar />
+            <View style={{ gap: space.md, marginBottom: space.xs }}>
+              <ChipTabs value={kind} onChange={(k) => { setKind(k); setFilter('all'); }} options={kinds.map((k) => ({ value: k, label: t(`party_${k}_plural`), icon: kindIcon[k] }))} />
+              <SummaryStrip items={[
+                { label: t(`parties_total_${kind}`), value: String(all.length), icon: kindIcon[kind] },
+                ...(showBal ? [{ label: t(`parties_outstanding_${kind}`), value: f.money(outstanding), tone: outstanding ? (kind === 'customer' ? 'warning' as const : 'negative' as const) : undefined, icon: 'clock-outline' }] : []),
+              ]} />
+              <ErrorBanner message={et(err)} />
+              <SearchField value={q} onChangeText={setQ} placeholder={t('search_parties')} />
               {showBal ? (
-                <SummaryStrip items={[
-                  { label: t(`party_${kind}_plural`), value: String(rows.length) },
-                  { label: kind === 'customer' ? t('label_to_receive') : t('label_to_pay'), value: f.money(total), tone: total ? (kind === 'customer' ? 'positive' : 'negative') : undefined },
-                  { label: t('filter_with_balance'), value: String(rows.filter((p) => (data.bal.get(p.id) ?? 0) > 0).length) },
+                <ChipTabs value={filter} onChange={setFilter} options={[
+                  { value: 'all', label: t('filter_all') }, { value: 'due', label: t('filter_with_balance') }, { value: 'settled', label: t('filter_settled') },
                 ]} />
               ) : null}
-              <SearchField value={q} onChangeText={setQ} placeholder={t('search_parties')} />
-              {showBal ? <ChipTabs value={onlyDue ? 'due' : 'all'} onChange={(v) => setOnlyDue(v === 'due')} options={[{ value: 'all', label: t('filter_all') }, { value: 'due', label: t('filter_with_balance') }]} /> : null}
             </View>
           }
-          ListEmptyComponent={<EmptyState title={t('empty_parties')} body={t('empty_parties_body')} icon={kindIcon[kind]} />}
-          renderItem={({ item: p, index }) => {
-            const b = data.bal.get(p.id) ?? 0;
-            return (
-              <GroupedItem index={index} count={rows.length}>
-                <ListRow avatar={p.data.name} title={p.data.name}
-                  subtitle={[p.data.phone || p.data.address, partyRoles(p.data).length > 1 ? partyRoles(p.data).map((x) => t(`prole_${x}`)).join(' · ') : ''].filter(Boolean).join(' · ')}
-                  right={showBal && b ? f.money(Math.abs(b)) : undefined}
-                  rightSub={showBal && b ? (b > 0 ? (kind === 'customer' ? t('label_to_receive') : t('label_to_pay')) : t('label_advance_credit')) : undefined}
-                  tone={b > 0 ? (kind === 'customer' ? 'positive' : 'negative') : b < 0 ? 'warning' : undefined}
-                  onPress={() => router.push({ pathname: '/party/[id]', params: { id: p.id } })} />
-              </GroupedItem>
-            );
-          }} />
+          ListEmptyComponent={<EmptyState title={q || filter !== 'all' ? t('empty_search') : t('empty_parties')} body={q || filter !== 'all' ? '' : t('empty_parties_body')} icon={kindIcon[kind]} />}
+          renderItem={({ item: p, index }) => (
+            <FadeInItem index={index} key={`${kind}-${p.id}`}>
+              <PartyCard name={p.data.name} phone={p.data.phone || p.data.address}
+                roles={partyRoles(p.data).length > 1 ? partyRoles(p.data).map((x) => t(`prole_${x}`)).join(' · ') : ''}
+                trade={TRADE[kind].plus.length ? data.trade.get(p.id) ?? 0 : null} balance={showBal ? data.bal.get(p.id) ?? 0 : null}
+                kind={kind} owesLabel={owesLabel}
+                onPress={() => router.push({ pathname: '/party/[id]', params: { id: p.id } })}
+                onEdit={() => router.push({ pathname: '/party-edit', params: { id: p.id } })}
+                onDelete={() => setRemove({ id: p.id, name: p.data.name })} />
+            </FadeInItem>
+          )} />
       )}
+      <ConfirmDialog visible={!!remove} destructive title={t('party_delete_title')} body={t('party_delete_body', { arg1: remove?.name ?? '' })}
+        confirmText={t('action_delete')} onConfirm={doRemove} onDismiss={() => setRemove(null)} />
+      {snack}
     </Screen>
+  );
+}
+
+/** One party: initials, name, phone, business total · paid, outstanding (coloured) and status, edit / delete. */
+function PartyCard({ name, phone, roles, trade, balance, kind, owesLabel, onPress, onEdit, onDelete }: {
+  name: string; phone: string; roles: string; trade: Paise | null; balance: Paise | null; kind: PartyKind; owesLabel: string;
+  onPress: () => void; onEdit: () => void; onDelete: () => void;
+}) {
+  const { t } = useTranslation();
+  const theme = useAppTheme();
+  const f = useFmt();
+  const b = balance ?? 0;
+  const pending = Math.max(0, b);
+  const paid = trade !== null ? Math.max(0, trade - pending) : null;
+  const tone = b > 0 ? (kind === 'customer' ? theme.ext.warning : theme.colors.error) : b < 0 ? theme.ext.success : theme.ext.success;
+  return (
+    <PressableScale onPress={onPress} scaleTo={0.98} hapticOnPress={false}
+      style={[styles.partyCard, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[1]]}>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <Avatar name={name} size={46} />
+        <View style={{ flex: 1, minWidth: 0, marginLeft: space.md }}>
+          <Text variant="titleMedium" numberOfLines={1} style={{ fontWeight: '800' }}>{name}</Text>
+          {phone ? <Text variant="bodySmall" numberOfLines={1} style={{ color: theme.colors.onSurfaceVariant, marginTop: 1 }}>{phone}</Text> : null}
+          {roles ? <Text variant="labelSmall" numberOfLines={1} style={{ color: theme.colors.onSurfaceVariant, marginTop: 1 }}>{roles}</Text> : null}
+        </View>
+        <IconButton icon="pencil-outline" size={20} onPress={onEdit} accessibilityLabel={t('action_edit')} style={{ margin: 0 }} />
+        <IconButton icon="trash-can-outline" size={20} iconColor={theme.colors.error} onPress={onDelete} accessibilityLabel={t('action_delete')} style={{ margin: 0 }} />
+      </View>
+      {balance !== null ? (
+        <View style={[styles.partyFigures, { borderTopColor: theme.colors.outlineVariant }]}>
+          {trade !== null ? (
+            <View style={{ flex: 1 }}>
+              <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>{t(kind === 'customer' ? 'party_total_sales' : 'party_total_purchases')}</Text>
+              <Text variant="titleSmall" style={{ fontWeight: '800', fontVariant: ['tabular-nums'] }}>{f.money(Math.max(0, trade))}</Text>
+            </View>
+          ) : null}
+          {paid !== null ? (
+            <View style={{ flex: 1 }}>
+              <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>{t(kind === 'customer' ? 'label_received' : 'label_paid')}</Text>
+              <Text variant="titleSmall" style={{ fontWeight: '800', fontVariant: ['tabular-nums'] }}>{f.money(paid)}</Text>
+            </View>
+          ) : null}
+          <View style={{ flex: 1, alignItems: 'flex-end' }}>
+            {/* Full column width, right-aligned (a content-sized label gets under-measured and cut). */}
+            <Text variant="labelSmall" textBreakStrategy="simple" style={{ alignSelf: 'stretch', textAlign: 'right', color: theme.colors.onSurfaceVariant }}>{b < 0 ? t('label_advance_credit') : owesLabel}</Text>
+            <Text variant="titleSmall" style={{ alignSelf: 'stretch', textAlign: 'right', fontWeight: '800', fontVariant: ['tabular-nums'], color: b ? tone : theme.colors.onSurface }}>{f.money(Math.abs(b))}</Text>
+            <View style={{ marginTop: 4 }}>
+              <StatusChip label={b > 0 ? t('party_status_due') : t('party_status_settled')} tone={b > 0 ? (kind === 'customer' ? 'warning' : 'negative') : 'positive'} />
+            </View>
+          </View>
+        </View>
+      ) : null}
+    </PressableScale>
   );
 }
 
@@ -154,7 +255,7 @@ export function PartyDetailScreen() {
     kind === 'customer' && data.due > 0 && canPostEntry(biz.role, 'customer_receipt') ? { key: 'recv', icon: 'cash-plus', label: t('action_receive_short'), primary: true, onPress: () => router.push({ pathname: '/payment', params: { mode: 'receive', partyId: id } }) } : null,
     isPayee && data.due > 0 && canPostEntry(biz.role, 'supplier_payment') ? { key: 'pay', icon: 'cash-minus', label: t('action_pay'), primary: true, onPress: () => router.push({ pathname: '/payment', params: { mode: 'pay', partyId: id } }) } : null,
     kind === 'owner' && data.due > 0 && canPostEntry(biz.role, 'consignment_payout') ? { key: 'payout', icon: 'cash-minus', label: t('action_pay_owner'), primary: true, onPress: () => router.push({ pathname: '/payment', params: { mode: 'payout', partyId: id } }) } : null,
-    kind === 'customer' && biz.can('manage_sales') ? { key: 'sale', icon: 'point-of-sale', label: t('action_new_sale'), onPress: () => router.push('/pos') } : null,
+    kind === 'customer' && biz.can('manage_sales') ? { key: 'sale', icon: 'point-of-sale', label: t('action_new_sale'), onPress: () => router.push({ pathname: '/sale-new', params: { customerId: id } }) } : null,
     kind === 'customer' && canPostEntry(biz.role, 'customer_receipt') ? { key: 'adv', icon: 'cash-lock', label: t('label_advance'), onPress: () => router.push({ pathname: '/payment', params: { mode: 'advance', partyId: id } }) } : null,
     kind === 'customer' && (data.due < 0 || data.advance > 0) && canPostEntry(biz.role, 'refund') ? { key: 'ref', icon: 'cash-refund', label: t('action_refund'), onPress: () => router.push({ pathname: '/payment', params: { mode: 'refund', partyId: id } }) } : null,
     p.data.phone ? { key: 'call', icon: 'phone-outline', label: t('action_call'), onPress: () => Linking.openURL(`tel:${p.data.phone}`) } : null,
@@ -199,8 +300,21 @@ export function PartyDetailScreen() {
         ) : null}
       </Card>
 
+      {/* Business with this party in the current furniture mode, as separate figure cards (the outstanding
+          balance is the big figure in the card above). */}
+      {fin && TRADE[kind].plus.length ? (() => {
+        const trade = sumBy(data.docs.filter((d) => !d.voided && [...TRADE[kind].plus, ...TRADE[kind].minus].includes(d.docType)),
+          (d) => (TRADE[kind].minus.includes(d.docType) ? -1 : 1) * docTotal(d));
+        const pending = Math.max(0, data.due);
+        return (
+          <SummaryStrip items={[
+            { label: t(kind === 'customer' ? 'party_total_sales' : 'party_total_purchases'), value: f.money(Math.max(0, trade)), icon: kind === 'customer' ? 'trending-up' : 'cart-outline' },
+            { label: t(kind === 'customer' ? 'label_received' : 'label_paid'), value: f.money(Math.max(0, trade - pending)), tone: 'positive', icon: 'cash-check' },
+          ]} />
+        );
+      })() : null}
+
       <ActionBar actions={actions} />
-      <DivisionBar />
 
       {p.data.phone || p.data.address || p.data.gstin || p.data.notes ? (
         <Card title={t('label_contact')}>
@@ -439,3 +553,8 @@ export function PaymentScreen() {
     </Screen>
   );
 }
+
+const styles = StyleSheet.create({
+  partyCard: { borderRadius: radius.lg, paddingLeft: space.md, paddingRight: space.xs, paddingVertical: space.md },
+  partyFigures: { flexDirection: 'row', gap: space.sm, marginTop: space.md, paddingTop: space.md, paddingRight: space.sm, borderTopWidth: StyleSheet.hairlineWidth },
+});

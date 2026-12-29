@@ -104,12 +104,18 @@ export function AreaChart({ series, labels, height = 170, description, formatAxi
         </View>
       ) : <View style={{ height }} />}
       <View style={{ flexDirection: 'row', marginTop: 6 }}>
-        {labels.map((l, i) => (
-          <Text key={i} variant="labelSmall" numberOfLines={1}
-            style={{ flex: 1, textAlign: i === 0 ? 'left' : i === labels.length - 1 ? 'right' : 'center', color: theme.colors.onSurfaceVariant, fontWeight: '500' }}>
-            {i % every === 0 || i === labels.length - 1 ? l : ''}
-          </Text>
-        ))}
+        {/* Each shown label may be wider than its slot (e.g. day "16" in a 31-day month): it overflows the
+            slot instead of collapsing to "…"; only every n-th label is drawn, so they never collide. */}
+        {labels.map((l, i) => {
+          const first = i === 0, last = i === labels.length - 1;
+          return (
+            <View key={i} style={{ flex: 1, alignItems: first ? 'flex-start' : last ? 'flex-end' : 'center', overflow: 'visible' }}>
+              {i % every === 0 || last ? (
+                <Text variant="labelSmall" numberOfLines={1} style={{ width: 48, textAlign: first ? 'left' : last ? 'right' : 'center', color: theme.colors.onSurfaceVariant, fontWeight: '500' }}>{l}</Text>
+              ) : null}
+            </View>
+          );
+        })}
       </View>
     </View>
   );

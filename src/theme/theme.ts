@@ -1,3 +1,4 @@
+import i18n from '@/localization/i18n';
 import { useColorScheme } from 'react-native';
 import { MD3DarkTheme, MD3LightTheme, configureFonts, useTheme, type MD3Theme } from 'react-native-paper';
 import { dark as D, divisionColor, heroGradient, light as L, soft } from './colors';
@@ -25,8 +26,7 @@ export interface AppTheme extends MD3Theme {
  * design system: display 32 · h1 26 · h2 20 · h3 16 · body 14.5 · label 13 · caption 12.
  * Text scales with the phone's font-size setting.
  */
-const fonts = configureFonts({
-  config: {
+const TYPE = {
     displayMedium: { fontSize: 40, lineHeight: 46, fontWeight: '800', letterSpacing: -1.2 },
     displaySmall: { fontSize: 32, lineHeight: 38, fontWeight: '700', letterSpacing: -0.6 },
     headlineMedium: { fontSize: 26, lineHeight: 32, fontWeight: '700', letterSpacing: -0.4 },
@@ -40,8 +40,20 @@ const fonts = configureFonts({
     labelLarge: { fontSize: 13, lineHeight: 18, fontWeight: '600', letterSpacing: 0.1 },
     labelMedium: { fontSize: 12.5, lineHeight: 17, fontWeight: '500', letterSpacing: 0.1 },
     labelSmall: { fontSize: 11, lineHeight: 15, fontWeight: '600', letterSpacing: 0.4 },
-  },
+} as const;
+const fonts = configureFonts({ config: TYPE });
+
+/**
+ * Hindi (Devanagari) typography: the same sizes and weights, but NO letter-spacing — on Android any
+ * tracking makes Devanagari (conjuncts, matras) measure narrower than it draws, so words wrap out of
+ * sight or get cut — and taller lines (≥ 1.5 × size) so matras above and below are never clipped.
+ */
+const hindiFonts = configureFonts({
+  config: Object.fromEntries(Object.entries(TYPE).map(([k, v]) => [k, { ...v, letterSpacing: 0, lineHeight: Math.max(v.lineHeight, Math.ceil(v.fontSize * 1.5)) }])) as unknown as typeof TYPE,
 });
+
+/** Letter-spacing for inline styles: none in Hindi (see `hindiFonts`). */
+export const tracking = (v: number) => (i18n.language?.startsWith('hi') ? 0 : v);
 
 export const lightTheme: AppTheme = {
   ...MD3LightTheme,
@@ -92,9 +104,14 @@ export const darkTheme: AppTheme = {
   },
 };
 
-export function useResolvedTheme(mode: ThemeMode): AppTheme {
+const hindiLight: AppTheme = { ...lightTheme, fonts: hindiFonts };
+const hindiDark: AppTheme = { ...darkTheme, fonts: hindiFonts };
+
+/** Theme for the colour mode and the app language (Hindi gets Devanagari-safe typography). */
+export function useResolvedTheme(mode: ThemeMode, language: string = 'en'): AppTheme {
   const system = useColorScheme();
   const dark = mode === 'dark' || (mode === 'system' && system === 'dark');
+  if (language.startsWith('hi')) return dark ? hindiDark : hindiLight;
   return dark ? darkTheme : lightTheme;
 }
 

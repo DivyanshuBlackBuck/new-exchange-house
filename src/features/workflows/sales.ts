@@ -10,7 +10,8 @@ import { newId } from '@/utils/ids';
 import { type Paise, add, mul, sub, sumBy } from '@/utils/money';
 import { balances } from './balances';
 import { divisionOfProduct, emptyParty, nextRecord, validateParty } from './catalog';
-import { returnedQtyOf } from './documents';
+import { buildVoid, returnedQtyOf } from './documents';
+import type { CommitInput } from '@/repositories/businessRepository';
 import { type Ctx, Invalid, assertDivision, checkDate, checkPayments, checkText, deny, metaOf, nowOf, paid, run, txDivision } from './context';
 
 export interface CartLine { productId: string; qty: number; unitPaise: Paise; discountPaise: Paise; taxBps: number }
@@ -40,100 +41,145 @@ export interface SaleInput {
  */
 export function createSale(ctx: Ctx, s: SaleInput) {
   return run(async () => {
-    if (!canCreateDoc(ctx.role, 'sale') || !canPostEntry(ctx.role, 'sale')) throw deny();
-    const division = txDivision(ctx);
-    checkDate(ctx, s.date);
-    if (!s.lines.length) throw new Invalid('items', 'required');
-    if (s.lines.length > MAX_DOC_ITEMS) throw new Invalid('items', 'too_many_items');
-    if (new Set(s.lines.map((l) => l.productId)).size !== s.lines.length) throw new Invalid('items', 'duplicate');
-    checkText('notes', s.notes ?? '', 500);
-    const payments = checkPayments(s.payments);
-    const advance = s.advanceAppliedPaise ?? 0;
-    if (!Number.isSafeInteger(advance) || advance < 0) throw new Invalid('advance', 'negative');
+    const b = await buildSale(ctx, s);
+    await ctx.repo.commit(b.commit);
+    return b.result;
+  });
+}
 
-    // Customer (existing or created now).
-    const records: BusinessRecord[] = [];
-    let customer: BusinessRecord<'party'> | null = null;
-    if (s.newCustomer?.name.trim()) {
-      const data: PartyData = emptyParty('customer', s.newCustomer.name.trim(), s.newCustomer.phone.trim());
-      validateParty(data);
-      customer = nextRecord(ctx, 'party', newId(), data, true, null);
-      records.push(customer);
-    } else if (s.customerId) {
-      customer = await ctx.repo.getRecord<'party'>(s.customerId);
-      if (!customer || customer.kind !== 'party') throw new Invalid('customer', 'required');
-    }
+/**
+ * Everything a sale writes, without committing it. `edit` is set when the sale replaces an invoice
+ * being cancelled in the same commit: its stock comes back first and its due no longer counts.
+ */
+async function buildSale(ctx: Ctx, s: SaleInput, edit?: { stockBack: Map<string, number>; releasedDue: Paise }) {
+  if (!canCreateDoc(ctx.role, 'sale') || !canPostEntry(ctx.role, 'sale')) throw deny();
+  const division = txDivision(ctx);
+  checkDate(ctx, s.date);
+  if (!s.lines.length) throw new Invalid('items', 'required');
+  if (s.lines.length > MAX_DOC_ITEMS) throw new Invalid('items', 'too_many_items');
+  if (new Set(s.lines.map((l) => l.productId)).size !== s.lines.length) throw new Invalid('items', 'duplicate');
+  checkText('notes', s.notes ?? '', 500);
+  const payments = checkPayments(s.payments);
+  const advance = s.advanceAppliedPaise ?? 0;
+  if (!Number.isSafeInteger(advance) || advance < 0) throw new Invalid('advance', 'negative');
 
-    const products = await Promise.all(s.lines.map((l) => ctx.repo.getRecord<'product'>(l.productId)));
-    const priced = priceInvoice(s.lines.map((l) => ({ qty: l.qty, unitPaise: l.unitPaise, discountPaise: l.discountPaise, taxBps: l.taxBps })),
-      s.invoiceDiscountPaise, s.deliveryPaise);
-    const items: DocItem[] = [];
-    const saleItems: SaleItem[] = [];
-    for (let i = 0; i < s.lines.length; i++) {
-      const p = products[i], pl = priced.lines[i];
-      if (!p || p.kind !== 'product') throw new Invalid(`item:${i}`, 'required');
-      if (!p.active) throw new Invalid(`item:${i}`, 'inactive');
-      // Strict separation: a NEW sale can only take NEW stock, an OLD sale only OLD stock.
-      if ((await divisionOfProduct(ctx, p.id)) !== division) throw new Invalid(`item:${i}`, 'wrong_division');
-      const base = {
-        productId: p.id, name: p.data.name, qty: pl.qty, unitPaise: pl.unitPaise, discountPaise: pl.discount, netPaise: pl.net,
-        taxBps: pl.taxBps, taxPaise: pl.tax,
-      };
-      if (p.data.ownership === 'consignment') {
-        const intake = p.data.consignmentId ? await ctx.repo.getDocument<'consignment_intake'>(p.data.consignmentId) : null;
-        if (!intake || intake.voided) throw new Invalid(`item:${i}`, 'required');
-        const c = intake.body as ConsignmentBody;
-        const ownerAmount = mul(c.ownerAmountPerUnitPaise, pl.qty);
-        items.push({ ...base, costPaise: 0, kind: 'consignment', consignmentId: intake.id, ownerId: intake.partyId, ownerAmountPaise: ownerAmount });
-        saleItems.push({ kind: 'consignment', amount: pl.net, ownerId: intake.partyId ?? '', ownerAmount, consignmentId: intake.id });
-      } else {
-        const cost = mul(p.data.costPaise, pl.qty);
-        items.push({ ...base, costPaise: cost, kind: 'owned' });
-        saleItems.push({ kind: 'owned', amount: pl.net, cost, productId: p.id });
-      }
-    }
+  // Customer (existing or created now).
+  const records: BusinessRecord[] = [];
+  let customer: BusinessRecord<'party'> | null = null;
+  if (s.newCustomer?.name.trim()) {
+    const data: PartyData = emptyParty('customer', s.newCustomer.name.trim(), s.newCustomer.phone.trim());
+    validateParty(data);
+    customer = nextRecord(ctx, 'party', newId(), data, true, null);
+    records.push(customer);
+  } else if (s.customerId) {
+    customer = await ctx.repo.getRecord<'party'>(s.customerId);
+    if (!customer || customer.kind !== 'party') throw new Invalid('customer', 'required');
+  }
 
-    const total = priced.total;
-    const paidNow = paid(payments);
-    if (add(paidNow, advance) > total) throw new Invalid('payments', 'exceeds_total');
-    const due = sub(sub(total, paidNow), advance);
-    if ((due > 0 || advance > 0) && !customer) throw new Invalid('customer', 'customer_required');
-    if (customer && advance > 0) {
-      const available = await balances.customerAdvance(ctx.repo, ctx.businessId, customer.id, division);
-      if (advance > available) throw new Invalid('advance', 'exceeds_due');
-    }
-    if (customer && due > 0 && customer.data.creditLimitPaise > 0) {
-      const owed = await balances.customerDue(ctx.repo, ctx.businessId, customer.id, division);
-      if (add(owed, due) > customer.data.creditLimitPaise) throw new Invalid('payments', 'exceeds_due');
-    }
-
-    const docId = s.opId;
-    const entryId = `${s.opId}-je`;
-    const entry = PostingRules.sale(metaOf(ctx, entryId, s.date, docId, `Invoice ${s.number}`, division), {
-      customerId: customer?.id ?? null, items: saleItems, tax: priced.tax, deliveryCharge: priced.delivery, payments, advanceApplied: advance,
-    });
-    const body: SaleBody = {
-      items, grossPaise: priced.gross, discountPaise: priced.discount, netPaise: priced.net, taxPaise: priced.tax, deliveryPaise: priced.delivery,
-      totalPaise: total, payments, advanceAppliedPaise: advance, duePaise: due, customerName: customer?.data.name ?? '',
-      customerPhone: customer?.data.phone ?? '', orderId: s.orderId ?? null, notes: (s.notes ?? '').trim(),
+  const products = await Promise.all(s.lines.map((l) => ctx.repo.getRecord<'product'>(l.productId)));
+  const priced = priceInvoice(s.lines.map((l) => ({ qty: l.qty, unitPaise: l.unitPaise, discountPaise: l.discountPaise, taxBps: l.taxBps })),
+    s.invoiceDiscountPaise, s.deliveryPaise);
+  const items: DocItem[] = [];
+  const saleItems: SaleItem[] = [];
+  for (let i = 0; i < s.lines.length; i++) {
+    const p = products[i], pl = priced.lines[i];
+    if (!p || p.kind !== 'product') throw new Invalid(`item:${i}`, 'required');
+    if (!p.active) throw new Invalid(`item:${i}`, 'inactive');
+    // Strict separation: a NEW sale can only take NEW stock, an OLD sale only OLD stock.
+    if ((await divisionOfProduct(ctx, p.id)) !== division) throw new Invalid(`item:${i}`, 'wrong_division');
+    const base = {
+      productId: p.id, name: p.data.name, qty: pl.qty, unitPaise: pl.unitPaise, discountPaise: pl.discount, netPaise: pl.net,
+      taxBps: pl.taxBps, taxPaise: pl.tax,
     };
-    const doc: BusinessDocument<'sale'> = {
-      id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'sale', date: s.date, number: s.number,
-      partyId: customer?.id ?? null, journalEntryId: entryId, refId: s.orderId ?? null, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
-    };
-    if (s.orderId) {
-      const order = await ctx.repo.getRecord<'order'>(s.orderId);
-      if (order && order.kind === 'order' && order.data.division && order.data.division !== division) throw new Invalid('order', 'wrong_division');
-      if (order && order.kind === 'order') records.push(nextRecord(ctx, 'order', order.id, { ...order.data, saleId: docId }, order.active, order));
+    if (p.data.ownership === 'consignment') {
+      const intake = p.data.consignmentId ? await ctx.repo.getDocument<'consignment_intake'>(p.data.consignmentId) : null;
+      if (!intake || intake.voided) throw new Invalid(`item:${i}`, 'required');
+      const c = intake.body as ConsignmentBody;
+      const ownerAmount = mul(c.ownerAmountPerUnitPaise, pl.qty);
+      items.push({ ...base, costPaise: 0, kind: 'consignment', consignmentId: intake.id, ownerId: intake.partyId, ownerAmountPaise: ownerAmount });
+      saleItems.push({ kind: 'consignment', amount: pl.net, ownerId: intake.partyId ?? '', ownerAmount, consignmentId: intake.id });
+    } else {
+      const cost = mul(p.data.costPaise, pl.qty);
+      items.push({ ...base, costPaise: cost, kind: 'owned' });
+      saleItems.push({ kind: 'owned', amount: pl.net, cost, productId: p.id });
     }
-    const need = new Map<string, number>();
-    for (const it of items) need.set(it.productId, (need.get(it.productId) ?? 0) + it.qty);
+  }
+
+  const total = priced.total;
+  const paidNow = paid(payments);
+  if (add(paidNow, advance) > total) throw new Invalid('payments', 'exceeds_total');
+  const due = sub(sub(total, paidNow), advance);
+  if ((due > 0 || advance > 0) && !customer) throw new Invalid('customer', 'customer_required');
+  if (customer && advance > 0) {
+    const available = await balances.customerAdvance(ctx.repo, ctx.businessId, customer.id, division);
+    if (advance > available) throw new Invalid('advance', 'exceeds_due');
+  }
+  if (customer && due > 0 && customer.data.creditLimitPaise > 0) {
+    const owed = sub(await balances.customerDue(ctx.repo, ctx.businessId, customer.id, division), edit?.releasedDue ?? 0);
+    if (add(owed, due) > customer.data.creditLimitPaise) throw new Invalid('payments', 'exceeds_due');
+  }
+
+  const docId = s.opId;
+  const entryId = `${s.opId}-je`;
+  const entry = PostingRules.sale(metaOf(ctx, entryId, s.date, docId, `Invoice ${s.number}`, division), {
+    customerId: customer?.id ?? null, items: saleItems, tax: priced.tax, deliveryCharge: priced.delivery, payments, advanceApplied: advance,
+  });
+  const body: SaleBody = {
+    items, grossPaise: priced.gross, discountPaise: priced.discount, netPaise: priced.net, taxPaise: priced.tax, deliveryPaise: priced.delivery,
+    totalPaise: total, payments, advanceAppliedPaise: advance, duePaise: due, customerName: customer?.data.name ?? '',
+    customerPhone: customer?.data.phone ?? '', orderId: s.orderId ?? null, notes: (s.notes ?? '').trim(),
+  };
+  const doc: BusinessDocument<'sale'> = {
+    id: docId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'sale', date: s.date, number: s.number,
+    partyId: customer?.id ?? null, journalEntryId: entryId, refId: s.orderId ?? null, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
+  };
+  if (s.orderId) {
+    const order = await ctx.repo.getRecord<'order'>(s.orderId);
+    if (order && order.kind === 'order' && order.data.division && order.data.division !== division) throw new Invalid('order', 'wrong_division');
+    if (order && order.kind === 'order') records.push(nextRecord(ctx, 'order', order.id, { ...order.data, saleId: docId }, order.active, order));
+  }
+  const need = new Map<string, number>();
+  for (const it of items) need.set(it.productId, (need.get(it.productId) ?? 0) + it.qty);
+  // In an edit the old invoice's items are back on the shelf before this sale takes them.
+  const checks = [...need].map(([productId, required]) => ({ productId, required: required - (edit?.stockBack.get(productId) ?? 0) })).filter((c) => c.required > 0);
+  const commit: CommitInput = {
+    opId: s.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'sale.create', records, entries: [entry], documents: [doc],
+    stockChecks: s.allowNegativeStock ? [] : checks,
+    audit: { recordType: 'sale', recordId: docId, after: { number: s.number, total, paid: paidNow, due } },
+  };
+  return { commit, result: { id: docId, number: s.number, total, due } };
+}
+
+/**
+ * Edits a sale: the old invoice is cancelled (void + reversal, stock back) and the corrected one is
+ * saved under the same invoice number — ONE atomic, idempotent commit, so stock and books can never
+ * be left half-changed and a double tap never saves twice. Payments already received against the
+ * old invoice stay with the customer and settle the new one. Sales with returns, an applied advance
+ * or a linked order are cancelled and re-entered instead.
+ */
+export function reviseSale(ctx: Ctx, r: { opId: string; saleId: string; reason: string; sale: Omit<SaleInput, 'opId' | 'number' | 'orderId' | 'advanceAppliedPaise'> }) {
+  return run(async () => {
+    // Retry / double tap after the edit was saved: return what was saved, write nothing.
+    const done = await ctx.repo.getDocument<'sale'>(r.opId);
+    if (done && done.docType === 'sale') {
+      const db = done.body as SaleBody;
+      return { id: done.id, number: done.number ?? '', total: db.totalPaise, due: db.duePaise };
+    }
+    const old = await ctx.repo.getDocument<'sale'>(r.saleId);
+    if (!old || old.docType !== 'sale') throw new Invalid('document', 'required');
+    const ob = old.body as SaleBody;
+    if (ob.advanceAppliedPaise > 0 || old.refId) throw new Invalid('document', 'cannot_edit');
+    if (old.division !== ctx.division) throw new Invalid('division', 'wrong_division');
+    const v = await buildVoid(ctx, { opId: `${r.opId}-void`, documentId: old.id, reason: r.reason });
+    const stockBack = new Map<string, number>();
+    for (const it of ob.items) stockBack.set(it.productId, (stockBack.get(it.productId) ?? 0) + it.qty);
+    const b = await buildSale(ctx, { ...r.sale, opId: r.opId, number: old.number ?? '', orderId: null, advanceAppliedPaise: 0 }, { stockBack, releasedDue: ob.duePaise });
     await ctx.repo.commit({
-      opId: s.opId, businessId: ctx.businessId, userId: ctx.uid, action: 'sale.create', records, entries: [entry], documents: [doc],
-      stockChecks: s.allowNegativeStock ? [] : [...need].map(([productId, required]) => ({ productId, required })),
-      audit: { recordType: 'sale', recordId: docId, after: { number: s.number, total, paid: paidNow, due } },
+      ...b.commit, action: 'sale.edit', entries: [...v.entries, ...(b.commit.entries ?? [])], documents: [...v.documents, ...(b.commit.documents ?? [])],
+      records: [...v.records, ...(b.commit.records ?? [])], stockChecks: [...v.stockChecks, ...(b.commit.stockChecks ?? [])],
+      audit: { recordType: 'sale', recordId: b.result.id, before: { id: old.id, total: ob.totalPaise }, after: { ...b.result }, reason: r.reason.trim() },
     });
-    return { id: docId, number: s.number, total, due };
+    return b.result;
   });
 }
 

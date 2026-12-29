@@ -7,7 +7,7 @@ import { TAX_RATES_BPS } from '@/features/sales/pricing';
 import { pickPhoto } from '@/services/files';
 import { useLogo } from '@/stores/logoStore';
 import { can } from '@/types/roles';
-import { Button, Dialog, Icon, Portal, Snackbar, Text, TouchableRipple } from 'react-native-paper';
+import { ActivityIndicator, Button, Dialog, Icon, Portal, Snackbar, Text, TouchableRipple } from 'react-native-paper';
 import Constants from 'expo-constants';
 import { useTranslation } from 'react-i18next';
 import { ErrorBanner, Field, PrimaryButton, useErrorText, useValidationText } from '@/components/ui';
@@ -16,10 +16,10 @@ import { businessService } from '@/firebase/businessService';
 import { usePreferences } from '@/stores/preferencesStore';
 import { useRole, useSession } from '@/stores/sessionStore';
 import { retryFailedAndSync, useSyncStatus } from '@/services/sync/syncService';
-import { AppError, type AppLanguage, type Business, type ThemeMode } from '@/types/models';
+import { AppError, type AppLanguage, type Business, type FurnitureMode, type ThemeMode } from '@/types/models';
 import { validators, type ValidationReason } from '@/utils/validators';
 import { validateBusiness } from '@/features/business/actions';
-import { radius, space, useAppTheme } from '@/theme/theme';
+import { radius, space, useAppTheme, tracking } from '@/theme/theme';
 import { signOut, unsyncedCount } from './actions';
 import type { TranslationKey } from '@/localization/i18n';
 
@@ -46,8 +46,45 @@ function Group({ title, children }: { title: string; children: ReactNode }) {
   const theme = useAppTheme();
   return (
     <View style={{ marginTop: space.md }}>
-      <Text variant="titleMedium" style={{ color: theme.colors.onBackground, fontWeight: '800', letterSpacing: -0.2, marginBottom: space.sm, marginLeft: space.xs }}>{title}</Text>
+      <Text variant="titleMedium" style={{ color: theme.colors.onBackground, fontWeight: '800', letterSpacing: tracking(-0.2), marginBottom: space.sm, marginLeft: space.xs }}>{title}</Text>
       <Card flush>{children}</Card>
+    </View>
+  );
+}
+
+/**
+ * Furniture display preference: the one app-wide mode (New / Old / Combined). Only the owner can
+ * change it; everyone else sees which mode the business is in.
+ */
+function FurnitureModeOptions({ value, pending, editable, onChange }: {
+  value: FurnitureMode; pending: FurnitureMode | null; editable: boolean; onChange: (m: FurnitureMode) => void;
+}) {
+  const { t } = useTranslation();
+  const theme = useAppTheme();
+  const opts: { mode: FurnitureMode; icon: string; title: TranslationKey; sub: TranslationKey; color: string }[] = [
+    { mode: 'NEW', icon: 'sofa-outline', title: 'furniture_mode_new', sub: 'furniture_mode_new_sub', color: theme.ext.division.NEW },
+    { mode: 'OLD', icon: 'history', title: 'furniture_mode_old', sub: 'furniture_mode_old_sub', color: theme.ext.division.OLD },
+    { mode: 'ALL', icon: 'store-outline', title: 'furniture_mode_all', sub: 'furniture_mode_all_sub', color: theme.colors.primary },
+  ];
+  return (
+    <View style={{ padding: space.lg, gap: space.sm }}>
+      {opts.map((o) => {
+        const on = value === o.mode;
+        return (
+          <PressableScale key={o.mode} onPress={() => onChange(o.mode)} disabled={!editable || on || pending !== null} scaleTo={0.98}
+            accessibilityRole="tab" accessibilityLabel={t(o.title)}
+            style={[st.modeOpt, { borderColor: on ? o.color : theme.colors.outlineVariant, borderWidth: on ? 2 : StyleSheet.hairlineWidth, backgroundColor: on ? o.color + '14' : 'transparent' }]}>
+            <View style={[st.tile, { backgroundColor: o.color + (on ? '29' : '1A') }]}><Icon source={o.icon} size={20} color={o.color} /></View>
+            <View style={{ flex: 1 }}>
+              <Text variant="titleSmall" style={{ fontWeight: on ? '800' : '600', color: theme.colors.onSurface }}>{t(o.title)}</Text>
+              <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: 2 }}>{t(o.sub)}</Text>
+            </View>
+            {pending === o.mode ? <ActivityIndicator size={18} color={o.color} />
+              : <Icon source={on ? 'check-circle' : 'checkbox-blank-circle-outline'} size={22} color={on ? o.color : theme.colors.outline} />}
+          </PressableScale>
+        );
+      })}
+      <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{t(editable ? 'furniture_mode_note' : 'furniture_mode_owner_only')}</Text>
     </View>
   );
 }
@@ -136,6 +173,15 @@ export function SettingsScreen() {
       upiId: biz.upiId.trim(),
     }), 'business_saved');
   };
+  const [modePending, setModePending] = useState<FurnitureMode | null>(null);
+  const changeMode = async (m: FurnitureMode) => {
+    if (!session.business || modePending) return;
+    setModePending(m);
+    setError(null);
+    const r = await businessService.setFurnitureMode(session.business.id, m);
+    setModePending(null);
+    if (r.ok) setToast(t('furniture_mode_saved')); else setError(r.error);
+  };
   const setB = (k: keyof Business) => (v: string) => setBiz((b) => (b ? { ...b, [k]: k === 'lowStockThreshold' ? Number(v.replace(/\D/g, '').slice(0, 4) || 0) : v } : b));
 
   const syncText = sync.running ? t('sync_running') : sync.pending > 0 ? t('sync_pending', { arg1: sync.pending }) : t('sync_all_done');
@@ -174,6 +220,12 @@ export function SettingsScreen() {
             </View>
           </Collapsible>
         </Group>
+
+        {session.business ? (
+          <Group title={t('furniture_mode_title')}>
+            <FurnitureModeOptions value={session.business.furnitureMode} pending={modePending} editable={can(role, 'manage_business_settings')} onChange={changeMode} />
+          </Group>
+        ) : null}
 
         <Group title={t('settings_appearance')}>
           <ThemeTiles value={prefs.theme} onChange={setTheme} labels={{ system: t('theme_system'), light: t('theme_light'), dark: t('theme_dark') }} />
@@ -264,5 +316,6 @@ const st = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.lg, paddingVertical: space.md, minHeight: 60 },
   tile: { width: 36, height: 36, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
   themeTile: { flex: 1, borderRadius: radius.sm + 2, padding: space.sm },
+  modeOpt: { flexDirection: 'row', alignItems: 'center', gap: space.md, borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: space.md },
   preview: { height: 62, borderRadius: 10, padding: 8, justifyContent: 'flex-end', overflow: 'hidden' },
 });

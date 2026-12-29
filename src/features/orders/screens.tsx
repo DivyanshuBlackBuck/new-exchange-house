@@ -8,8 +8,8 @@ import {
 } from '@/components/kit';
 import { EmptyState, ErrorBanner, Field, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
 import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
-import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
+import { searchNames, useLocalName } from '@/localization/dynamic';
 import { getBusinessRepository } from '@/repositories';
 import { type OrderData, type OrderStatus, ORDER_STATUSES } from '@/features/documents/types';
 import { saveOrder, setOrderStatus } from '@/features/workflows/orders';
@@ -39,7 +39,6 @@ export function OrdersScreen() {
   }).sort((a, b) => ((a.data as OrderData).deliveryDay ?? 1e9) - ((b.data as OrderData).deliveryDay ?? 1e9));
   return (
     <Screen title={t('orders_title')} fab={<Fab icon="plus" label={t('action_new_order')} onPress={() => router.push('/order-edit')} />}>
-      <DivisionBar />
       <ChipTabs value={filter} onChange={setFilter} options={[
         { value: 'open', label: t('filter_open') }, { value: 'today', label: t('filter_due_today') }, { value: 'delivered', label: t('ostatus_delivered') }, { value: 'all', label: t('filter_all') },
       ]} />
@@ -62,6 +61,7 @@ export function OrdersScreen() {
 interface Form { data: OrderData; delivery: string; prices: string[] }
 
 export function OrderEditScreen() {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
@@ -77,11 +77,11 @@ export function OrderEditScreen() {
   const { data } = useLive(async () => {
     const repo = await getBusinessRepository();
     const order = id ? await repo.getRecord<'order'>(id) : null;
-    const [products, customers] = await Promise.all([repo.listRecords(biz.bid, 'product', { activeOnly: true }), repo.listRecords(biz.bid, 'party', { activeOnly: true, subKind: 'customer' })]);
+    const [products, customers] = await Promise.all([repo.listRecords(biz.bid, 'product', { activeOnly: true, division: biz.division }), repo.listRecords(biz.bid, 'party', { activeOnly: true, subKind: 'customer' })]);
     const advance = order?.data.customerId && order.division ? await balances.customerAdvance(repo, biz.bid, order.data.customerId, order.division) : 0;
     const number = order ? order.data.number : await repo.nextNumber('ORD', 'order');
     return { order, products, customers, advance, number };
-  }, [id, biz.bid]);
+  }, [id, biz.bid, biz.division]);
   if (data && !form) {
     const d: OrderData = data.order?.data ?? {
       number: data.number, name: '', customerId: null, phone: '', address: '', items: [], deliveryPaise: 0, deliveryDay: todayEpochDay() + 1,
@@ -91,6 +91,8 @@ export function OrderEditScreen() {
   }
   if (!biz.can('manage_orders')) return <NoAccess />;
   if (!form || !data) return <LoadingView />;
+  // An order outside the app-wide furniture mode is not shown, even from an old link.
+  if (data.order && biz.division && data.order.division !== biz.division) return <Screen title={t('order_title')}><EmptyState title={t('not_found')} body="" /></Screen>;
   const d = form.data;
   const set = (patch: Partial<OrderData>) => setForm({ ...form, data: { ...d, ...patch } });
   const prices = form.prices.map(money0);
@@ -129,7 +131,7 @@ export function OrderEditScreen() {
               <Button mode="outlined" icon="cash-lock" onPress={() => router.push({ pathname: '/payment', params: { mode: 'advance', partyId: d.customerId!, docId: id } })}>{t('action_take_advance')}</Button>
             ) : null}
             {!d.saleId && d.status !== 'cancelled' && biz.can('manage_sales') ? (
-              <Button mode="contained" icon="receipt-text-outline" onPress={() => router.push({ pathname: '/pos', params: { orderId: id } })}>{t('action_create_invoice')}</Button>
+              <Button mode="contained" icon="receipt-text-outline" onPress={() => router.push({ pathname: '/sale-new', params: { orderId: id } })}>{t('action_create_invoice')}</Button>
             ) : null}
             {d.saleId ? <Button mode="outlined" icon="file-document-outline" onPress={() => router.push({ pathname: '/document/[id]', params: { id: d.saleId! } })}>{t('action_view_invoice')}</Button> : null}
           </View>
@@ -145,7 +147,7 @@ export function OrderEditScreen() {
       <Card title={t('label_items', { arg1: d.items.length })}>
         {d.items.map((i, k) => (
           <View key={i.productId} style={{ flexDirection: 'row', alignItems: 'center', gap: space.xs }}>
-            <Text style={{ flex: 1 }}>{i.name}</Text>
+            <Text style={{ flex: 1 }}>{ln(i.name, data.products.find((x) => x.id === i.productId)?.data.names)}</Text>
             <MoneyField style={{ width: 110 }} label={t('field_rate')} value={form.prices[k]} onChangeText={(v) => setForm({ ...form, prices: form.prices.map((x, j) => (j === k ? v : x)) })} editable={!locked} />
             <QtyStepper value={i.qty} onChange={(n) => set({ items: d.items.map((x, j) => (j === k ? { ...x, qty: n } : x)) })} />
             {!locked ? <IconButton icon="close" size={16} onPress={() => { set({ items: d.items.filter((_, j) => j !== k) }); setForm((fm) => fm && { ...fm, prices: fm.prices.filter((_, j) => j !== k) }); }} accessibilityLabel={t('action_remove')} /> : null}
@@ -162,7 +164,7 @@ export function OrderEditScreen() {
       <Field label={t('field_notes')} value={d.notes} onChangeText={(v) => set({ notes: v })} multiline editable={!locked} />
       {locked ? <Banner icon="lock-outline" text={t('order_locked')} /> : null}
       <PickerDialog visible={pickProduct} title={t('action_add_item')} onDismiss={() => setPickProduct(false)}
-        items={data.products.filter((p) => p.division === (data.order?.division ?? tx.division) && !d.items.some((i) => i.productId === p.id)).map((p) => ({ key: p.id, title: p.data.name, subtitle: p.data.sku, right: f.money(p.data.pricePaise) }))}
+        items={data.products.filter((p) => p.division === (data.order?.division ?? tx.division) && !d.items.some((i) => i.productId === p.id)).map((p) => ({ key: p.id, title: ln(p.data.name, p.data.names), subtitle: p.data.sku, search: searchNames(p.data.name, p.data.names), right: f.money(p.data.pricePaise) }))}
         onPick={(k) => {
           const p = data.products.find((x) => x.id === k)!;
           setForm({ ...form, data: { ...d, items: [...d.items, { productId: p.id, name: p.data.name, qty: 1, unitPaise: p.data.pricePaise }] }, prices: [...form.prices, toInput(p.data.pricePaise)] });

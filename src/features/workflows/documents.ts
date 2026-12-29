@@ -1,5 +1,5 @@
 import { PostingRules } from '@/features/accounting/postingRules';
-import { type BusinessRecord, type DocItem, type DocType, type RefurbishmentBody, type SecondHandBody, type VoidBody, secondHandItems } from '@/features/documents/types';
+import { type BusinessDocument, type BusinessRecord, type DocItem, type DocType, type RefurbishmentBody, type SecondHandBody, type VoidBody, secondHandItems } from '@/features/documents/types';
 import { movementsOf } from '@/features/inventory/stock';
 import { MAIN_BRANCH_ID } from '@/types/models';
 import { canCreateDoc, canEditRecord, canPostEntry } from '@/types/roles';
@@ -22,62 +22,74 @@ export async function returnedQtyOf(ctx: Ctx, refId: string, type: 'sale_return'
  */
 export function voidDocument(ctx: Ctx, v: { opId: string; documentId: string; reason: string }) {
   return run(async () => {
-    if (!canCreateDoc(ctx.role, 'void')) throw deny();
-    checkText('reason', v.reason, 300, true);
-    const doc = await ctx.repo.getDocument(v.documentId);
-    if (!doc) throw new Invalid('document', 'required');
-    if (doc.docType === 'void') throw new Invalid('document', 'invalid_format');
-    if (doc.voided) throw new Invalid('document', 'already_voided');
-    const division = assertDivision(ctx, doc.division);
-    const dependents = await ctx.repo.listDocuments(ctx.businessId, { refId: doc.id });
-    if (dependents.some((d) => !d.voided && d.docType !== 'void')) throw new Invalid('document', 'has_returns');
-
-    const entries = [];
-    let reversalId: string | null = null;
-    if (doc.journalEntryId) {
-      if (!canPostEntry(ctx.role, 'reversal')) throw deny();
-      const original = await ctx.repo.getEntry(doc.journalEntryId);
-      if (!original) throw new Invalid('document', 'required');
-      if (original.reversedBy) throw new Invalid('document', 'already_reversed');
-      reversalId = `${v.opId}-je`;
-      entries.push(PostingRules.reversal(metaOf(ctx, reversalId, ctx.today, doc.id, `Cancelled ${doc.number ?? doc.docType}: ${v.reason.trim()}`, division), original));
-    }
-    // Removing stock that was added (purchase, intake…) needs that stock to still be there.
-    const need = new Map<string, number>();
-    for (const m of movementsOf(doc)) if (m.qty > 0) need.set(m.productId, (need.get(m.productId) ?? 0) + m.qty);
-
-    const records: BusinessRecord[] = [];
-    // Items created by the voided document are retired (history stays).
-    const createdProducts = doc.docType === 'second_hand_purchase' ? secondHandItems(doc.body as SecondHandBody).map((i) => i.productId)
-      : doc.docType === 'consignment_intake' ? [(doc.body as { productId: string }).productId] : [];
-    if (canEditRecord(ctx.role, 'product')) {
-      for (const id of createdProducts) {
-        const p = await ctx.repo.getRecord<'product'>(id);
-        if (p) records.push(nextRecord(ctx, 'product', p.id, p.data, false, p));
-      }
-    }
-    if (doc.docType === 'refurbishment') {
-      // Cancelling a repair takes its cost back off the item.
-      const b = doc.body as RefurbishmentBody;
-      const p = await ctx.repo.getRecord<'product'>(b.productId);
-      if (p) records.push(nextRecord(ctx, 'product', p.id, { ...p.data, costPaise: Math.max(0, p.data.costPaise - b.totalPaise) }, p.active, p));
-    }
-    if (doc.docType === 'sale' && doc.refId) {
-      const o = await ctx.repo.getRecord<'order'>(doc.refId);
-      if (o && o.kind === 'order' && o.data.saleId === doc.id) records.push(nextRecord(ctx, 'order', o.id, { ...o.data, saleId: null }, o.active, o));
-    }
-    const body: VoidBody = { voidsId: doc.id, voidsType: doc.docType as DocType, voidsNumber: doc.number ?? '', reason: v.reason.trim() };
+    const b = await buildVoid(ctx, v);
     await ctx.repo.commit({
-      opId: v.opId, businessId: ctx.businessId, userId: ctx.uid, action: `${doc.docType}.void`, entries, records,
-      documents: [{
-        id: v.opId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'void', date: ctx.today, number: doc.number,
-        partyId: doc.partyId, journalEntryId: reversalId, refId: doc.id, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
-      }],
-      stockChecks: [...need].map(([productId, required]) => ({ productId, required })),
-      audit: { recordType: doc.docType, recordId: doc.id, after: { voided: true }, reason: v.reason.trim() },
+      opId: v.opId, businessId: ctx.businessId, userId: ctx.uid, action: `${b.docType}.void`, entries: b.entries, records: b.records,
+      documents: b.documents, stockChecks: b.stockChecks, audit: b.audit,
     });
     return { id: v.opId };
   });
+}
+
+/**
+ * Everything a cancellation writes (void document, reversal entry, retired items), without
+ * committing it — so a sale edit can cancel the old invoice and save the new one in ONE commit.
+ */
+export async function buildVoid(ctx: Ctx, v: { opId: string; documentId: string; reason: string }) {
+  if (!canCreateDoc(ctx.role, 'void')) throw deny();
+  checkText('reason', v.reason, 300, true);
+  const doc = await ctx.repo.getDocument(v.documentId);
+  if (!doc) throw new Invalid('document', 'required');
+  if (doc.docType === 'void') throw new Invalid('document', 'invalid_format');
+  if (doc.voided) throw new Invalid('document', 'already_voided');
+  const division = assertDivision(ctx, doc.division);
+  const dependents = await ctx.repo.listDocuments(ctx.businessId, { refId: doc.id });
+  if (dependents.some((d) => !d.voided && d.docType !== 'void')) throw new Invalid('document', 'has_returns');
+
+  const entries = [];
+  let reversalId: string | null = null;
+  if (doc.journalEntryId) {
+    if (!canPostEntry(ctx.role, 'reversal')) throw deny();
+    const original = await ctx.repo.getEntry(doc.journalEntryId);
+    if (!original) throw new Invalid('document', 'required');
+    if (original.reversedBy) throw new Invalid('document', 'already_reversed');
+    reversalId = `${v.opId}-je`;
+    entries.push(PostingRules.reversal(metaOf(ctx, reversalId, ctx.today, doc.id, `Cancelled ${doc.number ?? doc.docType}: ${v.reason.trim()}`, division), original));
+  }
+  // Removing stock that was added (purchase, intake…) needs that stock to still be there.
+  const need = new Map<string, number>();
+  for (const m of movementsOf(doc)) if (m.qty > 0) need.set(m.productId, (need.get(m.productId) ?? 0) + m.qty);
+
+  const records: BusinessRecord[] = [];
+  // Items created by the voided document are retired (history stays).
+  const createdProducts = doc.docType === 'second_hand_purchase' ? secondHandItems(doc.body as SecondHandBody).map((i) => i.productId)
+    : doc.docType === 'consignment_intake' ? [(doc.body as { productId: string }).productId] : [];
+  if (canEditRecord(ctx.role, 'product')) {
+    for (const id of createdProducts) {
+      const p = await ctx.repo.getRecord<'product'>(id);
+      if (p) records.push(nextRecord(ctx, 'product', p.id, p.data, false, p));
+    }
+  }
+  if (doc.docType === 'refurbishment') {
+    // Cancelling a repair takes its cost back off the item.
+    const b = doc.body as RefurbishmentBody;
+    const p = await ctx.repo.getRecord<'product'>(b.productId);
+    if (p) records.push(nextRecord(ctx, 'product', p.id, { ...p.data, costPaise: Math.max(0, p.data.costPaise - b.totalPaise) }, p.active, p));
+  }
+  if (doc.docType === 'sale' && doc.refId) {
+    const o = await ctx.repo.getRecord<'order'>(doc.refId);
+    if (o && o.kind === 'order' && o.data.saleId === doc.id) records.push(nextRecord(ctx, 'order', o.id, { ...o.data, saleId: null }, o.active, o));
+  }
+  const body: VoidBody = { voidsId: doc.id, voidsType: doc.docType as DocType, voidsNumber: doc.number ?? '', reason: v.reason.trim() };
+  const documents: BusinessDocument[] = [{
+    id: v.opId, businessId: ctx.businessId, branchId: MAIN_BRANCH_ID, division, docType: 'void', date: ctx.today, number: doc.number,
+    partyId: doc.partyId, journalEntryId: reversalId, refId: doc.id, body, createdBy: ctx.uid, createdAtMillis: nowOf(ctx),
+  }];
+  return {
+    doc, docType: doc.docType, entries, records, documents,
+    stockChecks: [...need].map(([productId, required]) => ({ productId, required })),
+    audit: { recordType: doc.docType, recordId: doc.id, after: { voided: true }, reason: v.reason.trim() },
+  };
 }
 
 /**

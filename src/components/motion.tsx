@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Modal, Pressable, StyleSheet, Text as RNText, Vibration, View, type LayoutChangeEvent, type StyleProp, type ViewStyle } from 'react-native';
+import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text as RNText, Vibration, View, type LayoutChangeEvent, type StyleProp, type ViewStyle } from 'react-native';
 import { Icon, Portal, Text } from 'react-native-paper';
 import Svg, { Circle, Path } from 'react-native-svg';
 import Animated, {
@@ -8,7 +8,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { setStatusBarStyle } from 'expo-status-bar';
-import { motion, radius, space, useAppTheme } from '@/theme/theme';
+import { motion, radius, space, useAppTheme, tracking } from '@/theme/theme';
 
 /**
  * Motion kit. Every animation is short, purposeful and skipped when the phone's "Remove
@@ -37,7 +37,9 @@ export function PressableScale({ children, onPress, onLongPress, scaleTo = 0.97,
   const flat = (StyleSheet.flatten(style) ?? {}) as Record<string, unknown>;
   const outer: Record<string, unknown> = {}, inner: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(flat)) (OUTER_KEYS.has(k) ? outer : inner)[k] = v;
-  const fills = 'width' in outer || 'flex' in outer || 'flexGrow' in outer || 'flexBasis' in outer;
+  // Grow the inner box only when the pressable itself grows along its parent's axis. (A fixed `width`
+  // needs no grow — the inner box stretches across — and growing would make it fill a fixed-height row.)
+  const fills = 'flex' in outer || 'flexGrow' in outer || 'flexBasis' in outer;
   return (
     <Pressable
       style={outer as ViewStyle}
@@ -120,8 +122,13 @@ export function Floating({ children, distance = 5 }: { children: ReactNode; dist
 /** Section entrance: fades and rises in, `order` staggers sections down the page. */
 export function Rise({ order = 0, children, style }: { order?: number; children: ReactNode; style?: StyleProp<ViewStyle> }) {
   const reduced = useReducedMotion();
-  if (reduced) return <View style={style}>{children}</View>;
-  return <Animated.View style={style} entering={FadeInDown.delay(60 + order * 70).duration(480).springify().damping(22).stiffness(140)}>{children}</Animated.View>;
+  // Animates only opacity/transform (not a layout "entering" animation): a section that appears
+  // later — e.g. alerts loading after the page — always takes its own space and pushes the rest down.
+  const v = useSharedValue(reduced ? 1 : 0);
+  const [delay] = useState(60 + order * 70); // fixed at mount: a later change of `order` does not replay it
+  useEffect(() => { v.value = withDelay(delay, withSpring(1, { damping: 22, stiffness: 140 })); }, [v, delay]);
+  const a = useAnimatedStyle(() => ({ opacity: Math.min(1, v.value), transform: [{ translateY: (1 - v.value) * 24 }] }));
+  return <Animated.View style={[style, a]}>{children}</Animated.View>;
 }
 
 /** Smooth expand/collapse of its content (height animates; content fades). */
@@ -240,8 +247,14 @@ export function SuccessMark({ size = 96 }: { size?: number }) {
   );
 }
 
-/** Bottom sheet: slides up (280 ms) over a fading backdrop; tap outside or back to dismiss. */
-export function BottomSheet({ visible, onDismiss, title, children }: { visible: boolean; onDismiss: () => void; title?: string; children: ReactNode }) {
+/**
+ * Bottom sheet: slides up (280 ms) over a fading backdrop; tap outside, the close button or Back to
+ * dismiss. Rounded top, title row with a close button, scrollable content that stays above the
+ * keyboard, and an optional `footer` (e.g. Save) pinned at the bottom.
+ */
+export function BottomSheet({ visible, onDismiss, title, children, footer, closeLabel = 'Close' }: {
+  visible: boolean; onDismiss: () => void; title?: string; children: ReactNode; footer?: ReactNode; closeLabel?: string;
+}) {
   const theme = useAppTheme();
   const insets = useSafeAreaInsets();
   const [mounted, setMounted] = useState(visible);
@@ -252,19 +265,30 @@ export function BottomSheet({ visible, onDismiss, title, children }: { visible: 
     if (visible) y.set(withTiming(0, { duration: 280, easing: Easing.out(Easing.cubic) }));
     else if (mounted) y.set(withTiming(1, { duration: 220, easing: Easing.in(Easing.cubic) }, (done) => { if (done) runOnJS(setMounted)(false); }));
   }, [visible, mounted, y]);
-  const sheet = useAnimatedStyle(() => ({ transform: [{ translateY: interpolate(y.value, [0, 1], [0, 600]) }] }));
+  const sheet = useAnimatedStyle(() => ({ transform: [{ translateY: interpolate(y.value, [0, 1], [0, 700]) }] }));
   const backdrop = useAnimatedStyle(() => ({ opacity: 1 - y.value }));
   if (!mounted) return null;
   return (
     <Modal transparent visible statusBarTranslucent onRequestClose={onDismiss} animationType="none">
-      <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.colors.backdrop }, backdrop]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onDismiss} accessibilityLabel="Close" />
-      </Animated.View>
-      <Animated.View style={[styles.sheet, { backgroundColor: theme.colors.surface, paddingBottom: insets.bottom + space.lg }, sheet]}>
-        <View style={[styles.grabber, { backgroundColor: theme.colors.outline }]} />
-        {title ? <Text variant="titleLarge" style={{ marginBottom: space.md }}>{title}</Text> : null}
-        {children}
-      </Animated.View>
+      <KeyboardAvoidingView style={{ flex: 1, justifyContent: 'flex-end' }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+        <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.colors.backdrop }, backdrop]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={onDismiss} accessibilityLabel={closeLabel} />
+        </Animated.View>
+        <Animated.View style={[styles.sheet, { backgroundColor: theme.colors.surface, paddingBottom: insets.bottom + space.md }, sheet]}>
+          <View style={[styles.grabber, { backgroundColor: theme.colors.outline }]} />
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: space.sm }}>
+            <Text variant="titleLarge" numberOfLines={1} style={{ flex: 1, fontWeight: '800' }}>{title ?? ''}</Text>
+            <Pressable onPress={onDismiss} accessibilityRole="button" accessibilityLabel={closeLabel} hitSlop={8}
+              style={[styles.sheetClose, { backgroundColor: theme.colors.surfaceVariant }]}>
+              <Icon source="close" size={18} color={theme.colors.onSurfaceVariant} />
+            </Pressable>
+          </View>
+          <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: space.md, paddingBottom: space.sm }}>
+            {children}
+          </ScrollView>
+          {footer ? <View style={{ paddingTop: space.sm }}>{footer}</View> : null}
+        </Animated.View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -273,32 +297,48 @@ export function BottomSheet({ visible, onDismiss, title, children }: { visible: 
  * Segmented control with an animated sliding indicator (division switcher, filters).
  * Each option can carry its own accent colour.
  */
-export function SegmentedSlider<T extends string>({ value, options, onChange, compact, onDark }: {
+export function SegmentedSlider<T extends string>({ value, options, onChange, compact, onDark, fit }: {
   value: T; options: { value: T; label: string; color?: string; icon?: string }[]; onChange: (v: T) => void; compact?: boolean; onDark?: boolean;
+  /**
+   * Size each option to its label (spare width shared evenly) instead of equal widths, so long labels
+   * are never cut off; the active indicator follows each option's measured box exactly.
+   */
+  fit?: boolean;
 }) {
   const theme = useAppTheme();
   const [w, setW] = useState(0);
+  const [boxes, setBoxes] = useState<Record<number, { x: number; w: number }>>({});
   const idx = Math.max(0, options.findIndex((o) => o.value === value));
   const x = useSharedValue(0);
-  // The track has 3 px padding on each side; segments share the inner width.
+  const iw = useSharedValue(0);
+  // The track has 3 px padding on each side; equal mode shares the inner width.
   const seg = options.length && w ? (w - 6) / options.length : 0;
-  useEffect(() => { x.value = withSpring(idx * seg, SPRING); }, [idx, seg, x]);
-  const ind = useAnimatedStyle(() => ({ transform: [{ translateX: x.value }] }));
+  const box = fit ? boxes[idx] : seg ? { x: 3 + idx * seg, w: seg } : undefined;
+  const bx = box?.x ?? -1, bw = box?.w ?? 0;
+  useEffect(() => {
+    if (bx < 0) return;
+    x.value = withSpring(bx, SPRING);
+    iw.value = iw.value ? withSpring(bw, SPRING) : bw;
+  }, [bx, bw, x, iw]);
+  const ind = useAnimatedStyle(() => ({ transform: [{ translateX: x.value }], width: iw.value }));
   const h = compact ? 36 : 44;
   const track = onDark ? 'rgba(255,255,255,0.14)' : theme.colors.surfaceVariant;
   const activeBg = onDark ? '#FFFFFF' : theme.colors.surface;
   return (
-    <View onLayout={(e: LayoutChangeEvent) => setW(e.nativeEvent.layout.width)} style={{ height: h, borderRadius: radius.pill, backgroundColor: track, flexDirection: 'row', padding: 3 }}
+    <View onLayout={(e: LayoutChangeEvent) => setW(e.nativeEvent.layout.width)} style={{ height: h, borderRadius: radius.pill, backgroundColor: track, flexDirection: 'row', padding: 3, overflow: 'hidden' }}
       accessibilityRole="tablist">
-      {seg ? <Animated.View style={[{ position: 'absolute', top: 3, left: 3, width: seg, height: h - 6, borderRadius: radius.pill, backgroundColor: activeBg, ...{ shadowColor: '#000', shadowOpacity: 0.08, shadowRadius: 6, shadowOffset: { width: 0, height: 2 }, elevation: 2 } }, ind]} /> : null}
-      {options.map((o) => {
+      {box ? <Animated.View pointerEvents="none" style={[{ position: 'absolute', top: 3, left: 0, height: h - 6, borderRadius: radius.pill, backgroundColor: activeBg, ...{ shadowColor: '#000', shadowOpacity: 0.08, shadowRadius: 6, shadowOffset: { width: 0, height: 2 }, elevation: 2 } }, ind]} /> : null}
+      {options.map((o, i) => {
         const active = o.value === value;
         const fg = active ? (o.color ?? theme.colors.primary) : onDark ? 'rgba(255,255,255,0.85)' : theme.colors.onSurfaceVariant;
         return (
-          <Pressable key={o.value} style={{ flex: 1, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 }}
+          <Pressable key={o.value}
+            style={fit ? { flexGrow: 1, flexShrink: 1, flexBasis: 'auto', paddingHorizontal: 10, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 }
+              : { flex: 1, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 }}
+            onLayout={fit ? (e) => { const l = e.nativeEvent.layout; setBoxes((b) => (b[i]?.x === l.x && b[i]?.w === l.width ? b : { ...b, [i]: { x: l.x, w: l.width } })); } : undefined}
             onPress={() => { if (!active) { haptic(); onChange(o.value); } }} accessibilityRole="tab" accessibilityState={{ selected: active }} accessibilityLabel={o.label}>
             {o.icon ? <Icon source={o.icon} size={16} color={fg} /> : null}
-            <RNText numberOfLines={1} style={{ fontSize: compact ? 12.5 : 13.5, fontWeight: active ? '700' : '600', color: fg }}>{o.label}</RNText>
+            <RNText numberOfLines={1} textBreakStrategy="simple" style={{ fontSize: compact ? 12.5 : 13.5, fontWeight: active ? '700' : '600', color: fg }}>{o.label}</RNText>
           </Pressable>
         );
       })}
@@ -336,7 +376,7 @@ export function AnimatedSplash({ title, subtitle }: { title: string; subtitle: s
         </Animated.View>
       </View>
       <Animated.View style={[{ alignItems: 'center', marginTop: space.xl }, text]}>
-        <RNText style={{ color: '#FFFFFF', fontSize: 26, fontWeight: '700', letterSpacing: -0.4 }}>{title}</RNText>
+        <RNText style={{ color: '#FFFFFF', fontSize: 26, fontWeight: '700', letterSpacing: tracking(-0.4) }}>{title}</RNText>
         <RNText style={{ color: 'rgba(255,255,255,0.75)', fontSize: 13.5, marginTop: 6 }}>{subtitle}</RNText>
       </Animated.View>
     </View>
@@ -347,7 +387,8 @@ export { FadeOut };
 
 const styles = StyleSheet.create({
   popup: { minWidth: 220, maxWidth: 300, alignItems: 'center', padding: space.xl, borderRadius: radius.lg, shadowOpacity: 0.18, shadowRadius: 24, shadowOffset: { width: 0, height: 10 }, elevation: 10 },
-  sheet: { position: 'absolute', left: 0, right: 0, bottom: 0, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, paddingHorizontal: space.lg, paddingTop: space.sm, maxHeight: '88%' },
+  sheet: { borderTopLeftRadius: radius.lg + 6, borderTopRightRadius: radius.lg + 6, paddingHorizontal: space.lg, paddingTop: space.sm, maxHeight: '88%' },
+  sheetClose: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
   grabber: { width: 40, height: 4, borderRadius: 2, alignSelf: 'center', marginBottom: space.md, opacity: 0.6 },
   ring: { position: 'absolute', width: 110, height: 110, borderRadius: 55, borderWidth: 2 },
   logo: { width: 92, height: 92, borderRadius: 28, backgroundColor: 'rgba(255,255,255,0.14)', alignItems: 'center', justifyContent: 'center' },

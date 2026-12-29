@@ -4,7 +4,7 @@ import {
 import { firestore } from './client';
 import { toAppError } from './errors';
 import {
-  type AuthUser, parseDivisions, type Business, type Member, type Result, type UserProfile, fail, ok,
+  type AuthUser, FURNITURE_MODES, type FurnitureMode, parseDivisions, type Business, type Member, type Result, type UserProfile, fail, ok,
 } from '@/types/models';
 import { isRole, type Role } from '@/types/roles';
 import type { Division } from '@/features/accounting/ledger';
@@ -38,6 +38,7 @@ const toBusiness = (s: DocumentSnapshot): Business | null => {
     id: s.id, name: d.name ?? '', ownerUid: d.ownerUid ?? '', address: d.address ?? '', phone: d.phone ?? '', email: d.email ?? '',
     gstin: d.gstin ?? '', currency: 'INR', invoicePrefix: d.invoicePrefix ?? 'NEH', lowStockThreshold: Number(d.lowStockThreshold ?? 2),
     defaultTaxBps: Number.isInteger(d.defaultTaxBps) ? d.defaultTaxBps : 0, invoiceNote: d.invoiceNote ?? '', upiId: d.upiId ?? '',
+    furnitureMode: FURNITURE_MODES.includes(d.furnitureMode) ? d.furnitureMode : 'ALL',
   };
 };
 const toMember = (s: DocumentSnapshot, bid: string): Member | null => {
@@ -136,6 +137,16 @@ export const businessService = {
   async updateMember(businessId: string, uid: string, role: Role, active: boolean, divisions: Division[] = ['NEW', 'OLD']): Promise<Result<void>> {
     try {
       await updateDoc(memberRef(businessId, uid), { role, active, divisions, updatedAt: serverTimestamp() });
+      return ok(undefined);
+    } catch (e) {
+      return fail(toAppError(e));
+    }
+  },
+
+  /** Owner only (rules): the app-wide furniture mode. Every member's app follows it live. */
+  async setFurnitureMode(businessId: string, mode: FurnitureMode): Promise<Result<void>> {
+    try {
+      await updateDoc(businessRef(businessId), { furnitureMode: mode, updatedAt: serverTimestamp() });
       return ok(undefined);
     } catch (e) {
       return fail(toAppError(e));

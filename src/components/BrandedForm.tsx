@@ -7,7 +7,7 @@ import Animated, { FadeInDown, FadeInUp, useReducedMotion } from 'react-native-r
 import Svg, { Circle } from 'react-native-svg';
 import { setStatusBarStyle } from 'expo-status-bar';
 import { LinearGradientBand } from './LinearGradientBand';
-import { elevation, radius, space, useAppTheme } from '@/theme/theme';
+import { elevation, radius, space, useAppTheme, tracking } from '@/theme/theme';
 
 /**
  * Brand layout for sign-in, sign-up, password reset and account setup: a navy hero with soft depth
@@ -33,12 +33,12 @@ export function BrandedForm({ title, subtitle, children }: { title: string; subt
           <View style={styles.logoRing}>
             <Image source={require('../../assets/icon.png')} style={styles.logo} accessibilityIgnoresInvertColors />
           </View>
-          <Text variant="headlineMedium" style={{ color: theme.ext.onHero, fontWeight: '800', textAlign: 'center', marginTop: space.md, letterSpacing: -0.5 }}>{t('app_name')}</Text>
+          <Text variant="headlineMedium" style={{ color: theme.ext.onHero, fontWeight: '800', textAlign: 'center', marginTop: space.md, letterSpacing: tracking(-0.5) }}>{t('app_name')}</Text>
           <Text variant="labelMedium" style={{ color: theme.ext.onHeroMuted, marginTop: 2, marginBottom: space.xl, textAlign: 'center' }}>{t('app_tagline')}</Text>
         </Animated.View>
         <Animated.View entering={reduced ? undefined : FadeInUp.delay(120).duration(560).springify().damping(18)}
           style={[styles.card, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[3]]}>
-          <Text variant="headlineSmall" style={{ fontWeight: '800', letterSpacing: -0.4 }}>{title}</Text>
+          <Text variant="headlineSmall" style={{ fontWeight: '800', letterSpacing: tracking(-0.4) }}>{title}</Text>
           <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant, marginTop: space.xs, marginBottom: space.lg }}>{subtitle}</Text>
           <View>{children}</View>
         </Animated.View>

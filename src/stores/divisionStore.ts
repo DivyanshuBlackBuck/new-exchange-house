@@ -1,39 +1,22 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { create } from 'zustand';
 import type { Division } from '@/features/accounting/ledger';
+import type { FurnitureMode } from '@/types/models';
 
 /**
- * The division switcher: Combined (whole business), New furniture or Old furniture. Remembered per
- * user across app restarts. Staff limited to one division always see only that division.
+ * The app-wide furniture mode: Combined (whole business), New furniture or Old furniture. It is ONE
+ * setting for the whole business, chosen by the owner in Settings and stored on the business
+ * document in Firestore (live for every member) — no screen keeps its own. Staff limited to one
+ * division always work in that division only.
  */
-export type DivisionView = 'ALL' | Division;
-interface DivisionState {
-  uid: string | null;
-  view: DivisionView;
-  load(uid: string, allowed: Division[]): Promise<void>;
-  set(view: DivisionView): void;
+export type DivisionView = FurnitureMode;
+
+/** The view a member actually gets: the business mode, narrowed to the divisions they work in. */
+export function viewOf(mode: FurnitureMode | undefined, allowed: Division[]): DivisionView {
+  if (allowed.length === 1) return allowed[0];
+  const m = mode ?? 'ALL';
+  return m === 'ALL' || allowed.includes(m) ? m : 'ALL';
 }
-const key = (uid: string) => `division:${uid}`;
-
-/** Views a user may pick from their allowed divisions (Combined needs both). */
-export const viewsFor = (allowed: Division[]): DivisionView[] =>
-  allowed.length > 1 ? ['ALL', 'NEW', 'OLD'] : allowed.length === 1 ? [allowed[0]] : [];
-
-export const useDivision = create<DivisionState>((set, get) => ({
-  uid: null,
-  view: 'ALL',
-  async load(uid, allowed) {
-    const views = viewsFor(allowed);
-    const saved = (await AsyncStorage.getItem(key(uid))) as DivisionView | null;
-    set({ uid, view: saved && views.includes(saved) ? saved : views[0] ?? 'ALL' });
-  },
-  set(view) {
-    const { uid } = get();
-    set({ view });
-    if (uid) AsyncStorage.setItem(key(uid), view).catch(() => undefined);
-  },
-}));
-
+/** Divisions in scope for the view: what lists show and what new records may be saved to. */
+export const scopeOf = (view: DivisionView, allowed: Division[]): Division[] => (view === 'ALL' ? allowed : [view]);
 /** Division for transactions from the current view: null in Combined (the form asks). */
 export const txDivisionOf = (view: DivisionView): Division | null => (view === 'ALL' ? null : view);
 /** Division filter for queries: null = combined. */

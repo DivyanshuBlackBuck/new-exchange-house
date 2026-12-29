@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 import { FlatList, KeyboardAvoidingView, RefreshControl, ScrollView, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
-import Animated, { Extrapolation, FadeInUp, interpolate, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
+import Animated, { FadeInUp } from 'react-native-reanimated';
 import {
   Button, Dialog, Divider, Icon, IconButton, Portal, Searchbar, Snackbar, Text, TouchableRipple,
 } from 'react-native-paper';
@@ -8,15 +8,13 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 import { router, useFocusEffect } from 'expo-router';
 import { setStatusBarStyle } from 'expo-status-bar';
 import Svg, { Circle, Defs, LinearGradient as SvgGradient, Rect, Stop } from 'react-native-svg';
-import { useBiz } from '@/hooks/useBiz';
 import { useTranslation } from 'react-i18next';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { elevation, radius, space, useAppTheme } from '@/theme/theme';
+import { elevation, radius, space, useAppTheme, tracking } from '@/theme/theme';
 import { FadeInItem, PressableScale, SegmentedSlider, haptic } from './motion';
 import { useSession } from '@/stores/sessionStore';
 import { retryFailedAndSync, useSyncStatus } from '@/services/sync/syncService';
 import { TENDER_METHODS, type Division, type PaymentMethod } from '@/features/accounting/ledger';
-import type { DivisionView } from '@/stores/divisionStore';
 import { Field, MoneyField } from './ui';
 import type { Payment } from '@/features/accounting/postingRules';
 import { formatINR, parseRupees, sub, sumBy, type Paise } from '@/utils/money';
@@ -51,10 +49,6 @@ export function useSyncRefresh(): [boolean, () => Promise<void>] {
 
 /** True inside a screen's navy hero (header buttons switch to the dashboard's translucent style). */
 const OnHero = createContext(false);
-/** Set by <DivisionBar/> anywhere inside a Screen: the switcher is then shown in the hero, like the dashboard. */
-type HeroDivision = { note: boolean } | null;
-const HeroDivisionCtx = createContext<((v: HeroDivision) => void) | null>(null);
-export const useHeroDivision = () => useContext(HeroDivisionCtx);
 
 /** Round icon button. In a hero it is translucent white (as on the dashboard); elsewhere a raised surface. */
 export function HeaderButton({ icon, onPress, label, tint }: { icon: string; onPress: () => void; label: string; tint?: string }) {
@@ -89,114 +83,86 @@ export function HeroBackground({ height }: { height?: number }) {
   );
 }
 
-/** Division switcher shown inside a hero (same control as the dashboard's). */
-function HeroDivisionSwitcher({ note }: { note: boolean }) {
-  const { t } = useTranslation();
-  const theme = useAppTheme();
-  const biz = useBiz();
-  return (
-    <View style={{ marginTop: space.md, gap: space.xs }}>
-      {biz.views.length > 1
-        ? <DivisionSwitcher value={biz.view} views={biz.views} onChange={biz.setView} onDark compact />
-        : <View style={{ alignSelf: 'flex-start', backgroundColor: 'rgba(255,255,255,0.92)', borderRadius: radius.pill, padding: 2 }}><DivisionChip division={biz.allowed[0] ?? null} /></View>}
-      {note && biz.division ? <Text variant="bodySmall" style={{ color: theme.ext.onHeroMuted }}>{t('division_money_note')}</Text> : null}
-    </View>
-  );
-}
-
 /**
- * Standard page, styled after the dashboard: a navy gradient hero (with the same depth circles)
- * carries the round back/action buttons, a bold white title and, when the screen has one, the
- * division switcher. As you scroll the hero moves away and a solid navy bar with the small title
- * fades in. Light/dark both keep the navy hero (as the dashboard does). Pull down to sync;
- * optional sticky footer and floating action.
+ * Standard page: a FIXED navy header — always the same height, never scrolls, shrinks or animates —
+ * with [← Back] Title [actions] in one row, and only the content below it scrolling. The same
+ * header (height, title size, alignment) on every screen. Pull down to sync; optional pinned
+ * `header`, sticky footer and floating action.
  */
 export function Screen({ title, subtitle, children, actions, back = true, scroll = true, footer, fab, padded = true, header, refreshable = true }: {
   title: string; subtitle?: string; children: ReactNode; actions?: ReactNode; back?: boolean; scroll?: boolean; footer?: ReactNode; fab?: ReactNode; padded?: boolean;
-  /** Pinned content under the hero (e.g. a filter row). */
+  /** Pinned content under the header (e.g. a filter row). */
   header?: ReactNode;
   /** Pull down to sync (default on for scrolling screens). */
   refreshable?: boolean;
 }) {
   const theme = useAppTheme();
-  const { t } = useTranslation();
   const insets = useSafeAreaInsets();
-  const y = useSharedValue(0);
   const [refreshing, refresh] = useSyncRefresh();
-  const [heroDivision, setHeroDivision] = useState<HeroDivision>(null);
-  const [heroH, setHeroH] = useState(0);
-  const onScroll = useAnimatedScrollHandler((e) => { y.value = e.contentOffset.y; });
-  // Navy hero in both themes → light status-bar icons, like the dashboard.
+  // Navy header in both themes → light status-bar icons.
   useFocusEffect(useCallback(() => { setStatusBarStyle('light'); }, []));
-  const BAR = 52;
-  const small = useAnimatedStyle(() => ({ opacity: interpolate(y.value, [40, 80], [0, 1], Extrapolation.CLAMP),
-    transform: [{ translateY: interpolate(y.value, [40, 80], [6, 0], Extrapolation.CLAMP) }] }));
-  const barBg = useAnimatedStyle(() => ({ opacity: interpolate(y.value, [20, 70], [0, 1], Extrapolation.CLAMP) }));
   const body = { paddingHorizontal: padded ? space.lg : 0, paddingTop: space.lg, paddingBottom: space.xxl * 2 + (fab ? 64 : 0), alignSelf: 'center' as const, width: '100%' as const, maxWidth: MAX_W, gap: space.md };
-  const goBack = () => (router.canGoBack() ? router.back() : router.replace('/dashboard'));
-  const buttons = (titleNode: ReactNode) => (
-    <OnHero.Provider value>
-      <View style={{ width: '100%', maxWidth: MAX_W + space.lg * 2, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.md, minHeight: back || actions ? BAR : space.sm, gap: space.sm }}>
-        {back ? <HeaderButton icon="arrow-left" onPress={goBack} label={t('action_back')} /> : null}
-        <View style={{ flex: 1 }}>{titleNode}</View>
-        {actions ? <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm }}>{actions}</View> : null}
-      </View>
-    </OnHero.Provider>
-  );
-  const hero = (topPad: number, withButtons: boolean) => (
-    <View style={[styles.hero, { paddingTop: topPad }]} onLayout={(e) => { const h = Math.round(e.nativeEvent.layout.height); if (h !== heroH) setHeroH(h); }}>
-      <HeroBackground height={heroH || undefined} />
-      {withButtons ? buttons(null) : null}
-      <View style={{ width: '100%', maxWidth: MAX_W, alignSelf: 'center', paddingHorizontal: space.lg, paddingTop: withButtons && (back || actions) ? space.sm : space.xs }}>
-        <Text variant="headlineMedium" accessibilityRole="header" numberOfLines={2} style={{ color: theme.ext.onHero, fontWeight: '800', letterSpacing: -0.5 }}>{title}</Text>
-        {subtitle ? <Text variant="bodyMedium" numberOfLines={2} style={{ color: theme.ext.onHeroMuted, marginTop: 2 }}>{subtitle}</Text> : null}
-        {heroDivision ? <HeroDivisionSwitcher note={heroDivision.note} /> : null}
-      </View>
+  const footerBar = footer ? (
+    <View style={[styles.footer, { paddingBottom: space.sm + insets.bottom, backgroundColor: theme.colors.surface, borderTopColor: theme.colors.outlineVariant, shadowColor: theme.ext.shadow }]}>
+      <View style={{ width: '100%', maxWidth: MAX_W, alignSelf: 'center' }}>{footer}</View>
     </View>
-  );
+  ) : null;
   return (
-    <HeroDivisionCtx.Provider value={setHeroDivision}>
+    <>
       <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
-        {scroll ? (
-          <>
-            <KeyboardAvoidingView style={{ flex: 1 }} behavior="height">
-              <Animated.ScrollView contentContainerStyle={{ paddingBottom: 0 }} keyboardShouldPersistTaps="handled" onScroll={onScroll} scrollEventThrottle={16}
-                refreshControl={refreshable ? <RefreshControl refreshing={refreshing} onRefresh={refresh} progressViewOffset={insets.top + BAR} colors={[theme.colors.primary]} progressBackgroundColor={theme.colors.surface} tintColor="#FFFFFF" /> : undefined}>
-                {hero(insets.top + space.xs + (back || actions ? BAR : 0), false)}
-                {header}
-                <View style={body}>{children}</View>
-              </Animated.ScrollView>
-              {footer ? (
-                <View style={[styles.footer, { paddingBottom: space.sm + insets.bottom, backgroundColor: theme.colors.surface, borderTopColor: theme.colors.outlineVariant, shadowColor: theme.ext.shadow }]}>
-                  <View style={{ width: '100%', maxWidth: MAX_W, alignSelf: 'center' }}>{footer}</View>
-                </View>
-              ) : null}
-            </KeyboardAvoidingView>
-            {/* Sticky bar over the hero: transparent at the top, solid navy with the small title once scrolled. */}
-            <View style={[styles.bar, { paddingTop: insets.top + space.xs }]} pointerEvents="box-none">
-              <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.ext.hero[0], borderBottomLeftRadius: 0 }, barBg]} pointerEvents="none" />
-              {buttons(
-                <Animated.Text numberOfLines={1} style={[{ fontSize: 17, fontWeight: '800', letterSpacing: -0.2, color: theme.ext.onHero, marginLeft: back ? 0 : space.xs }, small]}>{title}</Animated.Text>,
-              )}
-            </View>
-          </>
-        ) : (
-          <>
-            {hero(insets.top + space.xs, true)}
-            {header}
-            <KeyboardAvoidingView style={{ flex: 1 }} behavior="height">
-              <View style={{ flex: 1, width: '100%', maxWidth: MAX_W, alignSelf: 'center', paddingTop: space.md }}>{children}</View>
-              {footer ? (
-                <View style={[styles.footer, { paddingBottom: space.sm + insets.bottom, backgroundColor: theme.colors.surface, borderTopColor: theme.colors.outlineVariant, shadowColor: theme.ext.shadow }]}>
-                  <View style={{ width: '100%', maxWidth: MAX_W, alignSelf: 'center' }}>{footer}</View>
-                </View>
-              ) : null}
-            </KeyboardAvoidingView>
-          </>
-        )}
+        <AppHeader title={title} subtitle={subtitle} back={back} actions={actions} />
+        {header}
+        <KeyboardAvoidingView style={{ flex: 1 }} behavior="height">
+          {scroll ? (
+            <ScrollView keyboardShouldPersistTaps="handled"
+              refreshControl={refreshable ? <RefreshControl refreshing={refreshing} onRefresh={refresh} colors={[theme.colors.primary]} progressBackgroundColor={theme.colors.surface} tintColor={theme.colors.primary} /> : undefined}>
+              <View style={body}>{children}</View>
+            </ScrollView>
+          ) : (
+            <View style={{ flex: 1, width: '100%', maxWidth: MAX_W, alignSelf: 'center', paddingTop: space.md }}>{children}</View>
+          )}
+          {footerBar}
+        </KeyboardAvoidingView>
         {fab}
       </View>
-    </HeroDivisionCtx.Provider>
+    </>
+  );
+}
+
+/** Height of the header row (below the status bar) — identical on every screen. */
+export const HEADER_ROW = 56;
+
+/**
+ * The app's one blue header: fixed height (status bar + one row), navy gradient, [←] Title
+ * [actions] vertically centred. The title has one size everywhere and truncates; it never shrinks.
+ * `children` replaces the title block (the dashboard puts its greeting + shop name there); `flat`
+ * is for a navy section continuing right below it: solid navy, square bottom — no visible join.
+ */
+export function AppHeader({ title, subtitle, back, actions, children, flat }: { title?: string; subtitle?: string; back?: boolean; actions?: ReactNode; children?: ReactNode; flat?: boolean }) {
+  const navy = useAppTheme().ext.hero[0];
+  const theme = useAppTheme();
+  const { t } = useTranslation();
+  const insets = useSafeAreaInsets();
+  const goBack = () => (router.canGoBack() ? router.back() : router.replace('/dashboard'));
+  const height = insets.top + space.sm + HEADER_ROW + space.md;
+  return (
+    <OnHero.Provider value>
+      <View style={[styles.hero, { height, paddingTop: insets.top + space.sm }, flat ? { borderBottomLeftRadius: 0, borderBottomRightRadius: 0, backgroundColor: navy } : null]}>
+        {flat ? null : <HeroBackground height={height} />}
+        <View style={{ width: '100%', maxWidth: MAX_W + space.lg * 2, alignSelf: 'center', height: HEADER_ROW, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.md, gap: space.sm }}>
+          {back ? <HeaderButton icon="arrow-left" onPress={goBack} label={t('action_back')} /> : null}
+          <View style={{ flex: 1, minWidth: 0, marginLeft: back ? 0 : space.xs }}>
+            {children ?? (
+              <>
+                <Text variant="titleLarge" accessibilityRole="header" numberOfLines={1} style={[styles.headerTitle, { letterSpacing: tracking(-0.3) }]}>{title}</Text>
+                {subtitle ? <Text variant="bodySmall" numberOfLines={1} style={{ color: theme.ext.onHeroMuted }}>{subtitle}</Text> : null}
+              </>
+            )}
+          </View>
+          {actions ? <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm, flexShrink: 0 }}>{actions}</View> : null}
+        </View>
+      </View>
+    </OnHero.Provider>
   );
 }
 
@@ -215,7 +181,7 @@ export function Card({ children, style, onPress, title, right, flush, subtitle, 
       {title ? (
         <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: space.md, paddingHorizontal: flush ? space.lg : 0, paddingTop: flush ? space.lg : 0 }}>
           <View style={{ flex: 1 }}>
-            <Text variant="titleMedium" style={{ fontWeight: '800', letterSpacing: -0.2 }}>{title}</Text>
+            <Text variant="titleMedium" style={{ fontWeight: '800', letterSpacing: tracking(-0.2) }}>{title}</Text>
             {subtitle ? <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: 1 }}>{subtitle}</Text> : null}
           </View>
           {right}
@@ -250,7 +216,7 @@ export function Fab({ icon, label, onPress }: { icon: string; label: string; onP
       <PressableScale onPress={onPress} scaleTo={0.94} accessibilityLabel={label}
         style={[styles.fab, { backgroundColor: theme.colors.primary, shadowColor: theme.colors.primary }, elevation[2]]}>
         <Icon source={icon} size={20} color={theme.colors.onPrimary} />
-        <Text variant="labelLarge" style={{ color: theme.colors.onPrimary, fontWeight: '700', marginLeft: space.sm, fontSize: 14.5 }}>{label}</Text>
+        <Text variant="labelLarge" numberOfLines={1} textBreakStrategy="simple" style={{ color: theme.colors.onPrimary, fontWeight: '700', marginLeft: space.sm, fontSize: 14.5 }}>{label}</Text>
       </PressableScale>
     </Animated.View>
   );
@@ -260,26 +226,35 @@ export function Fab({ icon, label, onPress }: { icon: string; label: string; onP
  * A row of headline figures on one surface, styled like the dashboard's KPI panel: muted label
  * (optionally with a tinted icon tile) over a bold figure; hairlines separate the figures.
  */
+/**
+ * Key figures of a screen: every figure in its OWN small card, in a 2-column grid (equal widths,
+ * equal heights per row; an odd last card takes the full row). Long values shrink to fit.
+ */
 export function SummaryStrip({ items }: { items: { label: string; value: string; tone?: 'positive' | 'negative' | 'warning'; icon?: string }[] }) {
   const theme = useAppTheme();
   const color = (tone?: string) => (tone === 'positive' ? theme.ext.success : tone === 'negative' ? theme.colors.error : tone === 'warning' ? theme.ext.warning : theme.colors.onSurface);
+  const rows: (typeof items)[] = [];
+  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
   return (
-    <View style={[styles.strip, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[1]]}>
-      {items.map((x, i) => (
-        <React.Fragment key={x.label}>
-          {i > 0 ? <View style={{ width: StyleSheet.hairlineWidth, alignSelf: 'stretch', backgroundColor: theme.colors.outlineVariant }} /> : null}
-          <View style={{ flex: 1, paddingHorizontal: space.md }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-              {x.icon ? (
-                <View style={{ width: 22, height: 22, borderRadius: 8, backgroundColor: theme.ext.chart[i % theme.ext.chart.length] + '1C', alignItems: 'center', justifyContent: 'center', marginRight: 6 }}>
-                  <Icon source={x.icon} size={13} color={theme.ext.chart[i % theme.ext.chart.length]} />
+    <View style={{ gap: space.sm }}>
+      {rows.map((row, r) => (
+        <View key={r} style={{ flexDirection: 'row', gap: space.sm }}>
+          {row.map((x, k) => {
+            const i = r * 2 + k;
+            const tint = theme.ext.chart[i % theme.ext.chart.length];
+            return (
+              <View key={x.label} style={[styles.statCard, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[1]]}>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  {x.icon ? (
+                    <View style={[styles.statIcon, { backgroundColor: tint + '1C' }]}><Icon source={x.icon} size={15} color={tint} /></View>
+                  ) : null}
+                  <Text variant="labelMedium" numberOfLines={2} textBreakStrategy="simple" style={{ flex: 1, color: theme.colors.onSurfaceVariant }}>{x.label}</Text>
                 </View>
-              ) : null}
-              <Text variant="labelMedium" numberOfLines={1} style={{ flex: 1, color: theme.colors.onSurfaceVariant }}>{x.label}</Text>
-            </View>
-            <Text variant="titleLarge" numberOfLines={1} adjustsFontSizeToFit style={{ fontWeight: '800', color: color(x.tone), fontVariant: ['tabular-nums'], marginTop: 4 }}>{x.value}</Text>
-          </View>
-        </React.Fragment>
+                <Text variant="titleLarge" numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.6} style={{ fontWeight: '800', color: color(x.tone), fontVariant: ['tabular-nums'], marginTop: space.sm }}>{x.value}</Text>
+              </View>
+            );
+          })}
+        </View>
       ))}
     </View>
   );
@@ -300,7 +275,7 @@ export function ActionBar({ actions }: { actions: { key: string; icon: string; l
           <PressableScale key={a.key} onPress={a.onPress} scaleTo={0.95} accessibilityLabel={a.label}
             style={[styles.action, a.primary ? { backgroundColor: theme.colors.primary } : { backgroundColor: theme.colors.surface, borderColor: theme.colors.outlineVariant, borderWidth: StyleSheet.hairlineWidth }]}>
             <Icon source={a.icon} size={20} color={fg} />
-            <Text variant="labelMedium" numberOfLines={1} style={{ color: fg, fontWeight: '700', marginTop: 4 }}>{a.label}</Text>
+            <Text variant="labelMedium" numberOfLines={2} textBreakStrategy="simple" style={{ alignSelf: 'stretch', color: fg, fontWeight: '700', marginTop: 4, textAlign: 'center' }}>{a.label}</Text>
           </PressableScale>
         );
       })}
@@ -390,7 +365,7 @@ export function ListRow({ title, subtitle, right, rightSub, onPress, icon, tone,
         </View>
       ) : null}
       <View style={{ flex: 1, marginLeft: icon || avatar !== undefined ? space.md : 0 }}>
-        <Text variant="titleSmall" numberOfLines={1} style={{ textDecorationLine: strike ? 'line-through' : 'none', color: strike ? theme.colors.onSurfaceVariant : theme.colors.onSurface }}>{title}</Text>
+        <Text variant="titleSmall" numberOfLines={1} textBreakStrategy="simple" style={{ textDecorationLine: strike ? 'line-through' : 'none', color: strike ? theme.colors.onSurfaceVariant : theme.colors.onSurface }}>{title}</Text>
         {subtitle ? <Text variant="bodySmall" numberOfLines={2} style={{ color: theme.colors.onSurfaceVariant, marginTop: 1 }}>{subtitle}</Text> : null}
         {below ? <View style={{ marginTop: 5 }}>{below}</View> : null}
       </View>
@@ -458,7 +433,8 @@ export function ChipTabs<T extends string>({ value, options, onChange }: { value
           <PressableScale key={o.value} onPress={() => onChange(o.value)} scaleTo={0.94} accessibilityRole="tab"
             style={[styles.pill, on ? { backgroundColor: theme.colors.primary } : { backgroundColor: theme.colors.surface, borderColor: theme.colors.outlineVariant, borderWidth: StyleSheet.hairlineWidth }]}>
             {o.icon ? <Icon source={o.icon} size={16} color={on ? theme.colors.onPrimary : theme.colors.onSurfaceVariant} /> : null}
-            <Text variant="labelLarge" style={{ color: on ? theme.colors.onPrimary : theme.colors.onSurface, fontWeight: on ? '700' : '600' }}>{o.label}</Text>
+            {/* One line, measured simply: Android otherwise under-measures Hindi text and wraps it out of sight. */}
+            <Text variant="labelLarge" numberOfLines={1} textBreakStrategy="simple" style={{ color: on ? theme.colors.onPrimary : theme.colors.onSurface, fontWeight: on ? '700' : '600' }}>{o.label}</Text>
           </PressableScale>
         );
       })}
@@ -473,7 +449,7 @@ export function StatusChip({ label, tone = 'neutral' }: { label: string; tone?: 
   return (
     <View style={{ backgroundColor: bg, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 4, alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 6 }}>
       <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: fg }} />
-      <Text variant="labelSmall" style={{ color: fg, fontWeight: '700' }}>{label}</Text>
+      <Text variant="labelSmall" textBreakStrategy="simple" style={{ color: fg, fontWeight: '700' }}>{label}</Text>
     </View>
   );
 }
@@ -617,6 +593,8 @@ export function QtyStepper({ value, onChange, min = 1, max = 100_000 }: { value:
 }
 
 export type RangePreset = 'today' | 'week' | 'month' | 'year' | 'custom';
+/** Date filters start on Today everywhere (the app-wide default; options are unchanged). */
+export const DEFAULT_RANGE_PRESET: RangePreset = 'today';
 export function rangeOf(p: RangePreset, today = todayEpochDay()): DateRange {
   return p === 'today' ? dayRange(today) : p === 'week' ? weekRange(today) : p === 'month' ? monthRange(today) : p === 'year' ? financialYearRange(today) : monthRange(today);
 }
@@ -664,11 +642,12 @@ export const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.lg, paddingVertical: space.md, minHeight: 60 },
   bubble: { width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center' },
   pill: { flexDirection: 'row', alignItems: 'center', gap: 6, height: 36, paddingHorizontal: 14, borderRadius: radius.pill },
-  bar: { position: 'absolute', left: 0, right: 0, top: 0, zIndex: 2 },
-  hero: { overflow: 'hidden', borderBottomLeftRadius: 30, borderBottomRightRadius: 30, paddingBottom: space.xl },
+  hero: { overflow: 'hidden', borderBottomLeftRadius: 24, borderBottomRightRadius: 24 },
+  headerTitle: { color: '#FFFFFF', fontSize: 22, lineHeight: 30, fontWeight: '800' },
   action: { flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 64, borderRadius: radius.sm + 2, paddingHorizontal: 4 },
   fab: { flexDirection: 'row', alignItems: 'center', height: 54, paddingHorizontal: 20, borderRadius: radius.pill },
-  strip: { flexDirection: 'row', alignItems: 'center', borderRadius: radius.lg, paddingVertical: space.lg, paddingHorizontal: space.sm },
+  statCard: { flex: 1, minWidth: 0, borderRadius: radius.lg, paddingVertical: space.md, paddingHorizontal: space.md },
+  statIcon: { width: 26, height: 26, borderRadius: 9, alignItems: 'center', justifyContent: 'center', marginRight: space.sm },
   headerBtn: { width: 40, height: 40, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
   footer: { paddingHorizontal: space.lg, paddingTop: space.md, borderTopWidth: StyleSheet.hairlineWidth, shadowOpacity: 0.08, shadowRadius: 16, shadowOffset: { width: 0, height: -4 }, elevation: 10 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm },
@@ -694,21 +673,6 @@ export function NoAccess() {
 export const money0 = (s: string): Paise | null => (s.trim() ? parseRupees(s) : 0);
 /** Paise → editable text ('' for zero). */
 export const toInput = (p: Paise) => (p ? formatINR(p, { symbol: false }).replace(/,/g, '').replace(/\.00$/, '') : '');
-
-/** Division switcher: Combined / New furniture / Old furniture, with a sliding indicator. */
-export function DivisionSwitcher({ value, views, onChange, onDark, compact }: {
-  value: DivisionView; views: DivisionView[]; onChange: (v: DivisionView) => void; onDark?: boolean; compact?: boolean;
-}) {
-  const { t } = useTranslation();
-  const theme = useAppTheme();
-  if (views.length < 2) return null;
-  const label: Record<DivisionView, string> = { ALL: t('division_all'), NEW: t('division_NEW'), OLD: t('division_OLD') };
-  const icon: Record<DivisionView, string> = { ALL: 'store-outline', NEW: 'sofa-outline', OLD: 'history' };
-  return (
-    <SegmentedSlider value={value} onChange={onChange} onDark={onDark} compact={compact}
-      options={views.map((v) => ({ value: v, label: label[v], icon: icon[v], color: v === 'ALL' ? theme.colors.primary : theme.ext.division[v] }))} />
-  );
-}
 
 /** Small coloured tag showing which division a record belongs to. */
 export function DivisionChip({ division }: { division: Division | 'SHARED' | null | undefined }) {

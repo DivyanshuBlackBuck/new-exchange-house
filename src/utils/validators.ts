@@ -2,7 +2,7 @@ export type ValidationReason =
   | 'required' | 'invalid_format' | 'too_short' | 'too_long' | 'negative' | 'mismatch' | 'unbalanced'
   | 'insufficient_stock' | 'exceeds_due' | 'exceeds_total' | 'customer_required' | 'already_voided' | 'has_returns'
   | 'not_returnable' | 'duplicate' | 'too_many_items' | 'future_date' | 'same_account' | 'already_sold' | 'inactive'
-  | 'use_void' | 'already_reversed' | 'exceeds_stock' | 'wrong_division' | 'unclassified' | 'not_available';
+  | 'use_void' | 'already_reversed' | 'exceeds_stock' | 'wrong_division' | 'unclassified' | 'not_available' | 'cannot_edit' | 'in_use' | 'has_balance';
 
 const EMAIL = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 const INDIAN_PHONE = /^(\+91[- ]?)?[6-9]\d{9}$/;

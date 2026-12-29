@@ -127,6 +127,14 @@ describe('business provisioning (single business, admin-only)', () => {
     await assertFails(updateDoc(doc(db('manager'), `businesses/${BID}`), { name: 'Hacked' }));
     await assertFails(updateDoc(doc(db('owner'), `businesses/${BID}`), { ownerUid: 'someoneelse' }));
   });
+  it('only the owner sets the app-wide furniture mode, to New, Old or Combined only', async () => {
+    await assertSucceeds(updateDoc(doc(db('owner'), `businesses/${BID}`), { furnitureMode: 'NEW', updatedAt: serverTimestamp() }));
+    await assertSucceeds(updateDoc(doc(db('owner'), `businesses/${BID}`), { furnitureMode: 'ALL', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(db('owner'), `businesses/${BID}`), { furnitureMode: 'BOTH' }));
+    for (const role of ['manager', 'accountant', 'sales', 'inventory']) {
+      await assertFails(updateDoc(doc(db(role), `businesses/${BID}`), { furnitureMode: 'OLD' }));
+    }
+  });
 });
 
 describe('access codes are retired', () => {

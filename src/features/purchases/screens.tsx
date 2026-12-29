@@ -4,11 +4,12 @@ import { Button, Dialog, IconButton, Portal, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, KV, ListRow, NoAccess, PaymentsEditor, PickerDialog, QtyStepper, RangeFilter, Screen, SelectField, money0, rangeOf, rowsToPayments, toInput, useFmt, type PaymentRow, type RangePreset, Fab, GroupedItem, SummaryStrip,
+  Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, KV, ListRow, NoAccess, PaymentsEditor, PickerDialog, QtyStepper, RangeFilter, Screen, SelectField, money0, rangeOf, rowsToPayments, toInput, useFmt, type PaymentRow, type RangePreset, DEFAULT_RANGE_PRESET, Fab, GroupedItem, SummaryStrip,
 } from '@/components/kit';
 import { EmptyState, ErrorBanner, Field, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
 import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
 import { useLive } from '@/hooks/useLive';
+import { searchNames, useLocalName } from '@/localization/dynamic';
 import { getBusinessRepository } from '@/repositories';
 import { CONDITIONS, REPAIR_CATEGORIES, partyRoles, type Condition, type DocType, type ProductData } from '@/features/documents/types';
 import { createPurchase, createSecondHandPurchase, recordRefurbishment, type PurchaseLine } from '@/features/workflows/purchases';
@@ -28,8 +29,11 @@ export function PurchasesScreen() {
   const f = useFmt();
   const biz = useBiz();
   const [tab, setTab] = useState<PTab>('purchase');
-  const [preset, setPreset] = useState<RangePreset>('month');
-  const [range, setRange] = useState(rangeOf('month'));
+  // Second-hand buying is Old furniture only: no tab for it in the New furniture mode.
+  const usedTab = biz.division !== 'NEW' && biz.allowed.includes('OLD');
+  if (tab === 'second_hand_purchase' && !usedTab) setTab('purchase');
+  const [preset, setPreset] = useState<RangePreset>(DEFAULT_RANGE_PRESET);
+  const [range, setRange] = useState(rangeOf(DEFAULT_RANGE_PRESET));
   const { data } = useLive(async () => (await getBusinessRepository()).listDocuments(biz.bid, { types: [tab as DocType], range, division: biz.division }), [biz.bid, tab, range, biz.division]);
   if (!biz.can('manage_purchases')) return <NoAccess />;
   const rows = data ?? [];
@@ -41,7 +45,7 @@ export function PurchasesScreen() {
           ListHeaderComponent={
             <View style={{ gap: space.md, marginBottom: space.md }}>
               <ChipTabs value={tab} onChange={setTab} options={[
-                { value: 'purchase', label: t('doc_purchase_plural'), icon: 'cart-outline' }, { value: 'second_hand_purchase', label: t('doc_second_hand_plural'), icon: 'recycle' },
+                { value: 'purchase', label: t('doc_purchase_plural'), icon: 'cart-outline' }, ...(usedTab ? [{ value: 'second_hand_purchase' as const, label: t('doc_second_hand_plural'), icon: 'recycle' }] : []),
                 { value: 'purchase_return', label: t('doc_purchase_return_plural'), icon: 'cart-arrow-up' },
               ]} />
               <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
@@ -76,6 +80,7 @@ interface FormLine { productId: string | null; newProduct: ProductData | null; n
 
 /** Supplier bill: existing or new products, transport/loading capitalised, cash or credit. */
 export function PurchaseNewScreen() {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
@@ -135,7 +140,7 @@ export function PurchaseNewScreen() {
         <View style={{ flex: 1 }}><DateField label={t('field_date')} value={date} onChange={setDate} /></View>
       </View>
       {lines.map((l, i) => (
-        <Card key={i} title={l.name} right={<IconButton icon="close" size={18} onPress={() => setLines(lines.filter((_, j) => j !== i))} accessibilityLabel={t('action_remove')} />}>
+        <Card key={i} title={ln(l.name, data.products.find((x) => x.id === l.productId)?.data.names)} right={<IconButton icon="close" size={18} onPress={() => setLines(lines.filter((_, j) => j !== i))} accessibilityLabel={t('action_remove')} />}>
           {l.newProduct ? <Text variant="bodySmall">{t('label_new_product')}</Text> : null}
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm }}>
             <MoneyField style={{ flex: 1 }} label={t('field_unit_cost')} value={l.cost} onChangeText={(v) => setLines(lines.map((x, j) => (j === i ? { ...x, cost: v } : x)))}
@@ -167,7 +172,7 @@ export function PurchaseNewScreen() {
         onPick={(k) => { setSupplierId(k); setNewSupplier(null); setPickSupplier(false); }}
         onCreate={(q) => { setPickSupplier(false); setCreating({ kind: 'supplier', name: q, phone: '', price: '' }); }} createLabel={t('action_add_supplier')} />
       <PickerDialog visible={pickProduct} title={t('action_add_item')} onDismiss={() => setPickProduct(false)}
-        items={data.products.filter((p) => p.division === tx.division && !lines.some((l) => l.productId === p.id)).map((p) => ({ key: p.id, title: p.data.name, subtitle: p.data.sku, search: p.data.barcode }))}
+        items={data.products.filter((p) => p.division === tx.division && !lines.some((l) => l.productId === p.id)).map((p) => ({ key: p.id, title: ln(p.data.name, p.data.names), subtitle: p.data.sku, search: `${p.data.barcode} ${searchNames(p.data.name, p.data.names)}` }))}
         onPick={(k) => {
           const p = data.products.find((x) => x.id === k)!;
           setLines([...lines, { productId: p.id, newProduct: null, name: p.data.name, qty: 1, cost: toInput(p.data.costPaise), taxBps: p.data.taxBps }]);
@@ -301,6 +306,7 @@ export function SecondHandNewScreen() {
  * added to that item's cost, so it shows in the item's profit when it sells — never as an expense.
  */
 export function RefurbishScreen() {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
@@ -349,7 +355,7 @@ export function RefurbishScreen() {
     <MoneyField key={k} label={label} value={m[k]} onChangeText={(x) => setM({ ...m, [k]: x })} errorText={v[k] === null ? t('error_invalid_amount') : undefined} />
   );
   return (
-    <Screen title={t('action_refurbish')} subtitle={data.p.data.name} footer={<PrimaryButton onPress={save} loading={saving} disabled={!ok}>{t('action_save')}</PrimaryButton>}>
+    <Screen title={t('action_refurbish')} subtitle={ln(data.p.data.name, data.p.data.names)} footer={<PrimaryButton onPress={save} loading={saving} disabled={!ok}>{t('action_save')}</PrimaryButton>}>
       <Banner icon="information-outline" text={t('refurbish_cost_note')} />
       <ErrorBanner message={et(err)} />
       <Card>

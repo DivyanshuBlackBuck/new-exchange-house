@@ -1,14 +1,14 @@
+import { useLocalName } from '@/localization/dynamic';
 import React, { useMemo, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { Button, Dialog, Divider, Icon, Portal, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Banner, Card, ChipTabs, DivisionChip, KV, ListCard, ListRow, NoAccess, PaymentsEditor, QtyStepper, RangeFilter, Screen, StatusChip, rangeOf, rowsToPayments, useFmt, useSnack, type PaymentRow, type RangePreset, SearchField, HeaderButton, GroupedItem, SummaryStrip, Avatar,
+  Banner, Card, ChipTabs, DivisionChip, KV, ListCard, ListRow, NoAccess, PaymentsEditor, QtyStepper, RangeFilter, Screen, StatusChip, rangeOf, rowsToPayments, useFmt, useSnack, type PaymentRow, type RangePreset, DEFAULT_RANGE_PRESET, SearchField, HeaderButton, GroupedItem, SummaryStrip, Avatar, Fab,
 } from '@/components/kit';
 import { EmptyState, ErrorBanner, Field, LoadingView, PrimaryButton, useErrorText } from '@/components/ui';
 import { useBiz, useOperationId } from '@/hooks/useBiz';
-import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository } from '@/repositories';
 import type {
@@ -17,6 +17,7 @@ import type {
 } from '@/features/documents/types';
 import { secondHandItems } from '@/features/documents/types';
 import { documentDues } from '@/features/workflows/balances';
+import { invoiceDues } from '@/features/analytics/analytics';
 import { returnedQtyOf, voidDocument } from '@/features/workflows/documents';
 import { createSaleReturn } from '@/features/workflows/sales';
 import { createPurchaseReturn } from '@/features/workflows/purchases';
@@ -58,7 +59,8 @@ export function DocumentScreen() {
   const { data } = useLive(async () => {
     const repo = await getBusinessRepository();
     const doc = await repo.getDocument(id);
-    if (!doc) return { doc: null };
+    // A document outside the app-wide furniture mode is not shown, even from an old link.
+    if (!doc || (biz.division && doc.division !== biz.division)) return { doc: null };
     const linked = await repo.listDocuments(biz.bid, { refId: id });
     const party = doc.partyId ? await repo.getRecord<'party'>(doc.partyId) : null;
     let due: Paise | null = null;
@@ -71,7 +73,7 @@ export function DocumentScreen() {
       due = dues.find((x) => x.id === id)?.due ?? 0;
     }
     return { doc, linked, party, due };
-  }, [id, biz.bid]);
+  }, [id, biz.bid, biz.division]);
   if (!data) return <LoadingView />;
   const doc = data.doc;
   if (!doc) return <Screen title={t('not_found')}><EmptyState title={t('not_found')} body="" /></Screen>;
@@ -89,6 +91,9 @@ export function DocumentScreen() {
   };
   const canReturn = !doc.voided && ((doc.docType === 'sale' && canCreateDoc(biz.role, 'sale_return')) || (doc.docType === 'purchase' && canCreateDoc(biz.role, 'purchase_return')));
   const canVoid = !doc.voided && doc.docType !== 'void' && biz.can('void_documents') && canCreateDoc(biz.role, 'void');
+  // Edit = cancel and re-save in one step; not for sales with returns, an applied advance or a linked order.
+  const canEdit = canVoid && doc.docType === 'sale' && canCreateDoc(biz.role, 'sale') && !doc.refId
+    && !((doc.body as SaleBody).advanceAppliedPaise > 0) && !data.linked.some((l) => !l.voided && l.docType !== 'void');
 
   return (
     <Screen title={`${t(`doc_${doc.docType}`)}${doc.number ? ` ${doc.number}` : ''}`} subtitle={f.day(doc.date)}
@@ -152,6 +157,7 @@ export function DocumentScreen() {
         </>
       ) : null}
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: space.sm }}>
+        {canEdit ? <Button mode="contained-tonal" icon="pencil-outline" onPress={() => router.push({ pathname: '/sale-new', params: { edit: doc.id } })}>{t('action_edit_sale')}</Button> : null}
         {canReturn ? <Button mode="outlined" icon="keyboard-return" onPress={() => router.push({ pathname: '/return-new', params: { docId: doc.id } })}>{t('action_return')}</Button> : null}
         {doc.journalEntryId && isFin ? <Button mode="text" icon="book-open-outline" onPress={() => router.push({ pathname: '/entry/[id]', params: { id: doc.journalEntryId! } })}>{t('action_view_entry')}</Button> : null}
         {doc.refId && doc.docType !== 'sale' ? <Button mode="text" icon="link-variant" onPress={() => router.push({ pathname: '/document/[id]', params: { id: doc.refId! } })}>{t('action_view_original')}</Button> : null}
@@ -176,6 +182,7 @@ export function DocumentScreen() {
 }
 
 function Items({ items, costs, showCost }: { items: DocItem[]; costs: boolean; showCost?: boolean }) {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const f = useFmt();
   return (
@@ -183,7 +190,7 @@ function Items({ items, costs, showCost }: { items: DocItem[]; costs: boolean; s
       {items.map((i, n) => (
         <View key={`${i.productId}-${n}`}>
           {n ? <Divider style={{ marginVertical: 4 }} /> : null}
-          <ListRow title={i.name}
+          <ListRow title={ln(i.name)}
             subtitle={[`${i.qty} × ${f.money(i.unitPaise)}`, i.discountPaise ? `${t('field_discount')} ${f.money(i.discountPaise)}` : '', i.taxPaise ? `${t('field_gst')} ${f.money(i.taxPaise)}` : '',
               i.kind === 'consignment' ? t('ownership_consignment') : '', costs && showCost && i.costPaise ? `${t('label_cost')} ${f.money(i.costPaise)}` : ''].filter(Boolean).join(' · ')}
             right={f.money(i.netPaise + i.taxPaise)}
@@ -201,6 +208,7 @@ function Pays({ label, list }: { label: string; list: { method: string; amount: 
 }
 
 function DocBody({ doc, costs }: { doc: BusinessDocument; costs: boolean }) {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const f = useFmt();
   switch (doc.docType) {
@@ -267,7 +275,7 @@ function DocBody({ doc, costs }: { doc: BusinessDocument; costs: boolean }) {
         <>
           {items.map((it) => (
             <Card key={it.productId} onPress={() => router.push({ pathname: '/product/[id]', params: { id: it.productId } })}>
-              <KV label={t('field_item')} value={it.productName} bold />
+              <KV label={t('field_item')} value={ln(it.productName)} bold />
               <KV label={t('field_condition')} value={t(`condition_${it.condition}`)} />
               <KV label={t('field_purchase_price')} value={f.money(it.purchasePaise)} />
               {it.repairPaise ? <KV label={t('field_repair_cost')} value={f.money(it.repairPaise)} /> : null}
@@ -291,7 +299,7 @@ function DocBody({ doc, costs }: { doc: BusinessDocument; costs: boolean }) {
       const r = doc.body as RefurbishmentBody;
       return (
         <Card>
-          <KV label={t('field_item')} value={r.productName} bold />
+          <KV label={t('field_item')} value={ln(r.productName)} bold />
           <KV label={t('field_repair_category')} value={t(`repair_${r.category}`)} />
           {r.details ? <Text variant="bodySmall">{r.details}</Text> : null}
           {r.vendorName ? <KV label={t('field_repair_vendor')} value={r.vendorName} /> : null}
@@ -311,7 +319,7 @@ function DocBody({ doc, costs }: { doc: BusinessDocument; costs: boolean }) {
       const c = doc.body as ConsignmentBody;
       return (
         <Card>
-          <KV label={t('field_item')} value={c.productName} bold />
+          <KV label={t('field_item')} value={ln(c.productName)} bold />
           <KV label={t('field_qty')} value={String(c.qty)} />
           <KV label={t('field_owner_amount')} value={f.money(c.ownerAmountPerUnitPaise)} />
           <KV label={t('field_expected_price')} value={f.money(c.expectedPricePaise)} />
@@ -324,7 +332,7 @@ function DocBody({ doc, costs }: { doc: BusinessDocument; costs: boolean }) {
       const a = doc.body as StockAdjustmentBody;
       return (
         <Card>
-          <KV label={t('field_item')} value={a.productName} bold />
+          <KV label={t('field_item')} value={ln(a.productName)} bold />
           <KV label={t('field_qty')} value={a.qtyDelta > 0 ? `+${a.qtyDelta}` : String(a.qtyDelta)} />
           <KV label={t('field_reason')} value={t(`reason_${a.reason}`)} />
           {costs ? <KV label={t('label_value')} value={f.money(a.valuePaise)} /> : null}
@@ -338,63 +346,110 @@ function DocBody({ doc, costs }: { doc: BusinessDocument; costs: boolean }) {
     }
     default: {
       const b = doc.body as { productName?: string; qty?: number; reason?: string };
-      return <Card><KV label={t('field_item')} value={b.productName ?? ''} /><KV label={t('field_qty')} value={String(b.qty ?? '')} />{b.reason ? <Text>{b.reason}</Text> : null}</Card>;
+      return <Card><KV label={t('field_item')} value={ln(b.productName ?? '')} /><KV label={t('field_qty')} value={String(b.qty ?? '')} />{b.reason ? <Text>{b.reason}</Text> : null}</Card>;
     }
   }
 }
 
 /** Sales history with date filter and search. */
-export function SalesListScreen() {
+type PayStatus = 'paid' | 'partial' | 'unpaid' | 'cancelled';
+const payTone: Record<PayStatus, 'positive' | 'warning' | 'negative' | 'neutral'> = { paid: 'positive', partial: 'warning', unpaid: 'negative', cancelled: 'neutral' };
+
+/**
+ * Sales history (the Sales tab): every invoice of the current furniture mode with customer, items,
+ * total, received, pending (live — later payments included) and payment status. Search, date and
+ * status filters, summary cards, and "+ New sale".
+ */
+export function SalesListScreen({ tab: isTab = false }: { tab?: boolean }) {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
-  const [preset, setPreset] = useState<RangePreset>('month');
-  const [range, setRange] = useState(rangeOf('month'));
-  const [tab, setTab] = useState<'sale' | 'sale_return'>('sale');
+  const [preset, setPreset] = useState<RangePreset>(DEFAULT_RANGE_PRESET);
+  const [range, setRange] = useState(rangeOf(DEFAULT_RANGE_PRESET));
+  const [kind, setKind] = useState<'sale' | 'sale_return'>('sale');
+  const [status, setStatus] = useState<'all' | PayStatus>('all');
   const [q, setQ] = useState('');
-  const { data } = useLive(async () => (await getBusinessRepository()).listDocuments(biz.bid, { types: [tab], range, division: biz.division }), [biz.bid, tab, range, biz.division]);
+  const { data } = useLive(async () => {
+    const repo = await getBusinessRepository();
+    const docs = await repo.listDocuments(biz.bid, { types: [kind], range, division: biz.division });
+    // What is still pending on each invoice right now: the customer's payments are matched to
+    // their invoices oldest first, per division (same rule as the invoice screen).
+    const due = kind === 'sale' ? await invoiceDues(repo, biz.bid, docs) : new Map<string, Paise>();
+    return { docs, due };
+  }, [biz.bid, kind, range, biz.division]);
   const rows = useMemo(() => {
     const s = q.trim().toLowerCase();
     const mineOnly = !biz.can('view_financial_summary');
-    return (data ?? []).filter((d) => (!mineOnly || d.createdBy === biz.uid) && (!s || `${d.number} ${(d.body as SaleBody).customerName ?? ''}`.toLowerCase().includes(s)));
-  }, [data, q, biz]);
+    return (data?.docs ?? []).map((d) => {
+      const b = d.body as SaleBody;
+      const total = docTotal(d);
+      const pending = d.voided || kind !== 'sale' ? 0 : data?.due.get(d.id) ?? b.duePaise ?? 0;
+      const st: PayStatus = d.voided ? 'cancelled' : pending <= 0 ? 'paid' : pending >= total ? 'unpaid' : 'partial';
+      return { d, b, total, pending, received: d.voided ? 0 : total - pending, st };
+    }).filter((r) => (!mineOnly || r.d.createdBy === biz.uid)
+      && (kind !== 'sale' || status === 'all' || r.st === status)
+      && (!s || `${r.d.number ?? ''} ${r.b.customerName ?? ''} ${r.b.customerPhone ?? ''}`.toLowerCase().includes(s)));
+  }, [data, q, biz, kind, status]);
   if (!biz.can('manage_sales') && !biz.can('view_financial_summary')) return <NoAccess />;
-  const total = sumBy(rows.filter((d) => !d.voided), docTotal);
+  const live = rows.filter((r) => !r.d.voided);
+  const items = (b: SaleBody) => {
+    const names = (b.items ?? []).map((i) => (i.qty > 1 ? `${ln(i.name)} ×${i.qty}` : ln(i.name)));
+    return names.length > 2 ? `${names.slice(0, 2).join(', ')} +${names.length - 2}` : names.join(', ');
+  };
   return (
-    <Screen title={t('sales_history')} scroll={false}>
-      <FlatList data={rows} keyExtractor={(d) => d.id} contentContainerStyle={{ paddingHorizontal: space.lg, paddingBottom: 100 }}
+    <Screen title={t('nav_sales')} back={!isTab} scroll={false}
+      fab={biz.can('manage_sales') && kind === 'sale' ? <Fab icon="plus" label={t('action_new_sale')} onPress={() => router.push('/sale-new')} /> : undefined}>
+      {!data ? <LoadingView /> : (
+      <FlatList data={rows} keyExtractor={(r) => r.d.id} contentContainerStyle={{ paddingHorizontal: space.lg, paddingBottom: 140 }}
         ListHeaderComponent={
           <View style={{ gap: space.md, marginBottom: space.md }}>
-            <DivisionBar />
-            <ChipTabs value={tab} onChange={setTab} options={[{ value: 'sale', label: t('doc_sale_plural'), icon: 'receipt-text-outline' }, { value: 'sale_return', label: t('doc_sale_return_plural'), icon: 'keyboard-return' }]} />
-            <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
             <SummaryStrip items={[
-              { label: t('label_invoices'), value: String(rows.filter((d) => !d.voided).length) },
-              { label: t('label_total'), value: formatCompact(total) },
-              { label: t('label_on_credit'), value: formatCompact(sumBy(rows.filter((d) => !d.voided && d.docType === 'sale'), (d) => (d.body as SaleBody).duePaise ?? 0)), tone: 'warning' },
+              { label: t('metric_sales_count'), value: String(live.length), icon: 'receipt-text-outline' },
+              { label: kind === 'sale' ? t('metric_revenue') : t('label_total'), value: formatCompact(sumBy(live, (r) => r.total)), icon: 'trending-up' },
             ]} />
-            <SearchField value={q} onChangeText={setQ} placeholder={t('search_invoices')} />
+            {kind === 'sale' ? (
+              <SummaryStrip items={[
+                { label: t('label_received'), value: formatCompact(sumBy(live, (r) => r.received)), tone: 'positive', icon: 'cash-check' },
+                { label: t('label_pending'), value: formatCompact(sumBy(live, (r) => r.pending)), tone: 'warning', icon: 'clock-outline' },
+              ]} />
+            ) : null}
+            <SearchField value={q} onChangeText={setQ} placeholder={t('search_sales')} />
+            <ChipTabs value={kind} onChange={setKind} options={[{ value: 'sale', label: t('doc_sale_plural'), icon: 'receipt-text-outline' }, { value: 'sale_return', label: t('doc_sale_return_plural'), icon: 'keyboard-return' }]} />
+            <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
+            {kind === 'sale' ? (
+              <ChipTabs value={status} onChange={setStatus} options={[
+                { value: 'all', label: t('filter_all') }, { value: 'paid', label: t('pay_status_paid') }, { value: 'partial', label: t('pay_status_partial') },
+                { value: 'unpaid', label: t('pay_status_unpaid') }, { value: 'cancelled', label: t('pay_status_cancelled') },
+              ]} />
+            ) : null}
           </View>
         }
-        ListEmptyComponent={<EmptyState title={t('empty_sales')} body={t('empty_sales_body')} icon="receipt-text-outline" />}
-        renderItem={({ item: d, index }) => {
-          const b = d.body as SaleBody;
-          return (
-            <GroupedItem index={index} count={rows.length}>
-            <ListRow icon={docIcon[d.docType]} iconTone={d.docType === 'sale_return' ? 'warning' : 'positive'} title={`${d.number ?? ''} · ${b.customerName || (d.docType === 'sale' ? t('walk_in_customer') : '')}`}
-              subtitle={`${f.day(d.date)}${d.voided ? ` · ${t('status_voided')}` : ''}${d.docType === 'sale' && b.duePaise ? ` · ${t('label_credit_amount', { arg1: f.money(b.duePaise) })}` : ''}`}
-              right={f.money(docTotal(d))} strike={d.voided} tone={d.docType === 'sale' && b.duePaise ? 'warning' : undefined}
-              onPress={() => router.push({ pathname: '/document/[id]', params: { id: d.id } })}
-              below={!biz.division ? <DivisionChip division={d.division} /> : undefined} />
-            </GroupedItem>
-          );
-        }} />
+        ListEmptyComponent={<EmptyState title={q || status !== 'all' ? t('empty_sales_filtered') : t('empty_sales')} body={q || status !== 'all' ? '' : t('empty_sales_body')} icon="receipt-text-outline" />}
+        renderItem={({ item: r, index }) => (
+          <GroupedItem index={index} count={rows.length}>
+            <ListRow icon={docIcon[r.d.docType]} iconTone={r.d.docType === 'sale_return' ? 'warning' : r.st === 'paid' ? 'positive' : r.st === 'cancelled' ? 'neutral' : 'warning'}
+              title={`${r.b.customerName || (r.d.docType === 'sale' ? t('walk_in_customer') : '—')}`}
+              subtitle={[r.d.number, f.day(r.d.date), items(r.b)].filter(Boolean).join(' · ')}
+              right={f.money(r.total)} strike={r.d.voided}
+              onPress={() => router.push({ pathname: '/document/[id]', params: { id: r.d.id } })}
+              below={r.d.docType === 'sale' ? (
+                <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: space.xs }}>
+                  <StatusChip label={t(`pay_status_${r.st}`)} tone={payTone[r.st]} />
+                  {!r.d.voided && r.st !== 'paid' ? <Text variant="labelSmall" style={{ fontVariant: ['tabular-nums'] }}>{t('sale_paid_pending', { arg1: f.money(r.received), arg2: f.money(r.pending) })}</Text> : null}
+                  {!biz.division ? <DivisionChip division={r.d.division} /> : null}
+                </View>
+              ) : !biz.division ? <DivisionChip division={r.d.division} /> : undefined} />
+          </GroupedItem>
+        )} />
+      )}
     </Screen>
   );
 }
 
 /** Return some/all items of a sale (customer return) or a purchase (back to the supplier). */
 export function ReturnScreen() {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
@@ -443,7 +498,7 @@ export function ReturnScreen() {
         const left = i.qty - (data.done.get(i.productId) ?? 0);
         return (
           <Card key={i.productId}>
-            <Text variant="titleSmall">{i.name}</Text>
+            <Text variant="titleSmall">{ln(i.name)}</Text>
             <Text variant="bodySmall">{t('return_left', { arg1: i.qty, arg2: left })}</Text>
             {left > 0 ? <QtyStepper value={qty[i.productId] ?? 0} min={0} max={left} onChange={(n) => setQty({ ...qty, [i.productId]: n })} /> : <StatusChip label={t('status_returned')} />}
           </Card>

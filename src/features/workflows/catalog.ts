@@ -1,3 +1,5 @@
+import { balances } from './balances';
+import type { LocalNames } from '@/localization/dynamic';
 import { PostingRules } from '@/features/accounting/postingRules';
 import {
   type AdjustmentReason, type BusinessDocument, type BusinessRecord, type CategoryData, type ExpenseCategoryData, type PartyData,
@@ -53,10 +55,31 @@ export interface ProductInput {
 }
 
 /** Creates or edits a product. SKU and barcode must be unique among products. */
+/** Firestore rejects undefined values: drop the per-language keys when there is nothing to store. */
+function dropEmpty<T extends { names?: LocalNames; descriptions?: LocalNames }>(d: T): T {
+  if (!d.names) delete d.names;
+  if (!d.descriptions) delete d.descriptions;
+  return d;
+}
+
+/** Trimmed per-language names / descriptions; empty ones dropped, absent when none (old shape kept). */
+function cleanNames(d: { names?: LocalNames; descriptions?: LocalNames }) {
+  const one = (v: LocalNames | undefined, max: number) => {
+    const out: LocalNames = {};
+    for (const l of ['en', 'hi'] as const) {
+      const s = (v?.[l] ?? '').trim();
+      if (s) { checkText(`name_${l}`, s, max); out[l] = s; }
+    }
+    return Object.keys(out).length ? out : undefined;
+  };
+  const names = one(d.names, 120), descriptions = one(d.descriptions, 1000);
+  return { names, descriptions };
+}
+
 export function saveProduct(ctx: Ctx, input: ProductInput) {
   return run(async () => {
     if (!canEditRecord(ctx.role, 'product') || (!can(ctx.role, 'manage_inventory') && !can(ctx.role, 'manage_purchases'))) throw deny();
-    const d: ProductData = { ...input.data, name: input.data.name.trim(), sku: input.data.sku.trim(), barcode: input.data.barcode.trim() };
+    const d: ProductData = dropEmpty({ ...input.data, name: input.data.name.trim(), sku: input.data.sku.trim(), barcode: input.data.barcode.trim(), ...cleanNames(input.data) });
     validateProduct(d);
     const existing = input.id ? await ctx.repo.getRecord<'product'>(input.id) : null;
     if (input.id && !existing) throw new Invalid('id', 'invalid_format');
@@ -112,6 +135,30 @@ export function saveProduct(ctx: Ctx, input: ProductInput) {
 const summary = (d: ProductData) => ({ name: d.name, sku: d.sku, price: d.pricePaise, cost: d.costPaise, tax: d.taxBps });
 
 /** Deactivates / reactivates any record. History (sales, ledgers) is never deleted. */
+/**
+ * "Delete" a customer / supplier: the party is archived (hidden from lists and pickers; every
+ * invoice, payment and statement line stays). Refused while anything is still owed either way, in
+ * either furniture division.
+ */
+export function archiveParty(ctx: Ctx, opId: string, id: string) {
+  return run(async () => {
+    const p = await ctx.repo.getRecord<'party'>(id);
+    if (!p || p.kind !== 'party') throw new Invalid('party', 'required');
+    if (!canEditRecord(ctx.role, 'party')) throw deny();
+    const [due, pay, owner, advance] = await Promise.all([
+      balances.customerDue(ctx.repo, ctx.businessId, id), balances.supplierDue(ctx.repo, ctx.businessId, id),
+      balances.ownerDue(ctx.repo, ctx.businessId, id, null), balances.customerAdvance(ctx.repo, ctx.businessId, id),
+    ]);
+    if (due || pay || owner || advance) throw new Invalid('party', 'has_balance');
+    if (!p.active) return id;
+    await ctx.repo.commit({
+      opId, businessId: ctx.businessId, userId: ctx.uid, action: 'party.archive',
+      records: [nextRecord(ctx, 'party', id, p.data, false, p)], audit: { recordType: 'party', recordId: id, before: { active: true }, after: { active: false } },
+    });
+    return id;
+  });
+}
+
 export function setRecordActive(ctx: Ctx, opId: string, id: string, active: boolean) {
   return run(async () => {
     const existing = await ctx.repo.getRecord(id);
@@ -167,10 +214,12 @@ export function saveParty(ctx: Ctx, opId: string, id: string | null, data: Party
 export function saveCategory(ctx: Ctx, opId: string, id: string | null, data: CategoryData) {
   return run(async () => {
     if (!canEditRecord(ctx.role, 'category')) throw deny();
-    const d = { ...data, name: data.name.trim() };
+    const d: CategoryData = dropEmpty({ ...data, name: data.name.trim(), description: (data.description ?? '').trim(), ...cleanNames(data) });
     checkText('name', d.name, 60, true);
+    checkText('description', d.description ?? '', 200);
     const all = await ctx.repo.listRecords(ctx.businessId, 'category');
-    if (all.some((c) => c.id !== id && c.data.name.toLowerCase() === d.name.toLowerCase())) throw new Invalid('name', 'duplicate');
+    // Names are unique among the categories in use (case-insensitive); a deleted one's name can be reused.
+    if (all.some((c) => c.id !== id && c.active && c.data.name.toLowerCase() === d.name.toLowerCase())) throw new Invalid('name', 'duplicate');
     const existing = id ? all.find((c) => c.id === id) ?? null : null;
     const rid = existing?.id ?? newId();
     await ctx.repo.commit({
@@ -179,6 +228,27 @@ export function saveCategory(ctx: Ctx, opId: string, id: string | null, data: Ca
       audit: { recordType: 'category', recordId: rid, after: { name: d.name } },
     });
     return rid;
+  });
+}
+
+/**
+ * Deletes a category: it is retired (kept in history, hidden from lists and pickers), never erased.
+ * Refused while any product — of either furniture division — still belongs to it.
+ */
+export function deleteCategory(ctx: Ctx, opId: string, id: string) {
+  return run(async () => {
+    if (!canEditRecord(ctx.role, 'category')) throw deny();
+    const c = await ctx.repo.getRecord<'category'>(id);
+    if (!c || c.kind !== 'category') throw new Invalid('category', 'required');
+    if (!c.active) return id;
+    const used = (await ctx.repo.listRecords(ctx.businessId, 'product')).filter((p) => p.data.categoryId === id).length;
+    if (used) throw new Invalid('category', 'in_use');
+    await ctx.repo.commit({
+      opId, businessId: ctx.businessId, userId: ctx.uid, action: 'category.delete',
+      records: [nextRecord(ctx, 'category', id, c.data, false, c)],
+      audit: { recordType: 'category', recordId: id, before: { name: c.data.name }, after: { active: false } },
+    });
+    return id;
   });
 }
 

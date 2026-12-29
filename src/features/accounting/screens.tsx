@@ -1,14 +1,14 @@
+import { useLocalName } from '@/localization/dynamic';
 import React, { useState } from 'react';
 import { Image, StyleSheet, View } from 'react-native';
 import { Button, Dialog, Icon, IconButton, Portal, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, KV, ListCard, ListRow, MethodChips, NoAccess, PaymentsEditor, PickerDialog, RangeFilter, Screen, SelectField, StatusChip, money0, rangeOf, rowsToPayments, useFmt, useSnack, type PaymentRow, type RangePreset, Fab, HeaderButton,
+  Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, KV, ListCard, ListRow, MethodChips, NoAccess, PaymentsEditor, PickerDialog, RangeFilter, Screen, SelectField, StatusChip, money0, rangeOf, rowsToPayments, useFmt, useSnack, type PaymentRow, type RangePreset, DEFAULT_RANGE_PRESET, Fab, HeaderButton,
 } from '@/components/kit';
 import { EmptyState, ErrorBanner, Field, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
 import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
-import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository, getLedgerRepository } from '@/repositories';
 import { ACCOUNTS, MONEY_ACCOUNTS, PAYMENT_METHODS, type AccountKey, type Division, type PaymentMethod } from '@/features/accounting/ledger';
@@ -32,12 +32,14 @@ import { formatCompact } from '@/utils/money';
 /** Translated name of an expense category code (built-in) or the business's own name for it. */
 export function useCategoryName() {
   const { t } = useTranslation();
+  const ln = useLocalName();
   const biz = useBiz();
   const { data } = useLive(async () => (await getBusinessRepository()).listRecords(biz.bid, 'expense_category'), [biz.bid]);
   return (code: string | null) => {
     if (!code) return t('expcat_misc');
     if ((EXPENSE_CATEGORIES as readonly string[]).includes(code)) return t(`expcat_${code}`);
-    return data?.find((c) => c.data.code === code)?.data.name ?? code;
+    const own = data?.find((c) => c.data.code === code)?.data.name;
+    return own ? ln(own) : code;
   };
 }
 export const accountLabel = (k: AccountKey) => `account_${k}` as const;
@@ -48,8 +50,8 @@ export function ExpensesScreen() {
   const f = useFmt();
   const biz = useBiz();
   const cat = useCategoryName();
-  const [preset, setPreset] = useState<RangePreset>('month');
-  const [range, setRange] = useState(rangeOf('month'));
+  const [preset, setPreset] = useState<RangePreset>(DEFAULT_RANGE_PRESET);
+  const [range, setRange] = useState(rangeOf(DEFAULT_RANGE_PRESET));
   const { data } = useLive(async () => (await getBusinessRepository()).lines(biz.bid, { accounts: [ACCOUNTS.OPERATING_EXPENSES.code], range, division: biz.division }), [biz.bid, range, biz.division]);
   if (!biz.can('manage_expenses')) return <NoAccess />;
   const rows = (data ?? []).filter((l) => l.entryType === 'expense').reverse();
@@ -61,7 +63,6 @@ export function ExpensesScreen() {
     <Screen title={t('expenses_title')}
       actions={<HeaderButton icon="chart-pie" onPress={() => router.push({ pathname: '/report', params: { type: 'expenses' } })} label={t('report_expenses')} />}
       fab={<Fab icon="plus" label={t('action_add_expense')} onPress={() => router.push('/expense-new')} />}>
-      <DivisionBar />
       <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
       {net ? (
         <Card title={t('label_total_expenses')}>
@@ -92,6 +93,7 @@ export function ExpensesScreen() {
 }
 
 export function ExpenseNewScreen() {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
@@ -138,7 +140,7 @@ export function ExpenseNewScreen() {
     setSaving(false);
     if (r.ok) router.back(); else { op.renew(); setErr(r.error); }
   };
-  const cats = [...EXPENSE_CATEGORIES.map((c) => ({ key: c, title: t(`expcat_${c}`) })), ...(data ?? []).map((c) => ({ key: c.data.code, title: c.data.name }))];
+  const cats = [...EXPENSE_CATEGORIES.map((c) => ({ key: c, title: t(`expcat_${c}`) })), ...(data ?? []).map((c) => ({ key: c.data.code, title: ln(c.data.name), search: c.data.name }))];
   return (
     <Screen title={t('action_add_expense')} footer={<PrimaryButton onPress={save} loading={saving} disabled={!valid}>{t('action_save')}</PrimaryButton>}>
       {biz.both ? (
@@ -272,7 +274,6 @@ export function AccountingScreen() {
   ];
   return (
     <Screen title={t('accounting_title')}>
-      <DivisionBar note />
       <Card>
         <Text variant="labelMedium" style={{ color: theme.colors.onSurfaceVariant }}>{t('metric_total_money')}</Text>
         <CountUp value={total} format={f.money} variant="headlineMedium" style={{ fontWeight: '800', color: total < 0 ? theme.colors.error : theme.colors.onSurface }} />
@@ -316,7 +317,6 @@ export function DaybookScreen() {
     ...rows.map((e) => [f.day(e.entryEpochDay), t(`entry_${e.type}`), e.narration, csvMoney(e.amountPaise), e.reversed ? t('status_reversed') : ''])]);
   return (
     <Screen title={t('daybook_title')} actions={<HeaderButton icon="file-delimited-outline" onPress={exportCsv} label={t('action_export_csv')} />}>
-      <DivisionBar />
       <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
       <ListCard items={rows} keyOf={(e) => e.id} empty={<EmptyState title={t('daybook_empty')} body="" icon="book-open-outline" />}
         render={(e) => (
@@ -334,8 +334,8 @@ export function AccountBookScreen() {
   const f = useFmt();
   const biz = useBiz();
   const { account } = useLocalSearchParams<{ account: AccountKey }>();
-  const [preset, setPreset] = useState<RangePreset>('month');
-  const [range, setRange] = useState(rangeOf('month'));
+  const [preset, setPreset] = useState<RangePreset>(DEFAULT_RANGE_PRESET);
+  const [range, setRange] = useState(rangeOf(DEFAULT_RANGE_PRESET));
   const { data } = useLive(async () => {
     const repo = await getBusinessRepository();
     const code = ACCOUNTS[account].code;
@@ -359,7 +359,6 @@ export function AccountBookScreen() {
       <HeaderButton icon="file-delimited-outline" onPress={() => shareCsv(t(`book_${account}`), [header, ...body])} label={t('action_export_csv')} />
       <HeaderButton icon="file-pdf-box" onPress={() => sharePdf(t(`book_${account}`), reportHtml(biz.business, t(`book_${account}`), `${f.day(range.start)} – ${f.day(range.end)}`, header.map((label, i) => ({ label, right: i >= 3 })), body, null, t))} label={t('action_export_pdf')} />
     </>}>
-      <DivisionBar note />
       <RangeFilter preset={preset} range={range} onChange={(p, r) => { setPreset(p); setRange(r); }} />
       <Card>
         <KV label={t('label_opening_balance')} value={f.money(data?.opening ?? 0)} />
@@ -389,7 +388,6 @@ export function TrialBalanceScreen() {
   return (
     <Screen title={t('trial_balance_title')} actions={data ? <HeaderButton icon="file-pdf-box" label={t('action_export_pdf')}
       onPress={() => sharePdf('Trial-balance', reportHtml(biz.business, t('trial_balance_title'), t('label_as_of', { arg1: f.day(day) }), cols, rows, ['', csvMoney(data.totalDebit), csvMoney(data.totalCredit)], t))} /> : null}>
-      <DivisionBar note />
       <DateField label={t('label_as_of_date')} value={day} onChange={setDay} />
       {data ? (
         <Card>
@@ -422,8 +420,8 @@ export function ProfitLossScreen() {
   const f = useFmt();
   const biz = useBiz();
   const cat = useCategoryName();
-  const [preset, setPreset] = useState<RangePreset>('month');
-  const [range, setRange] = useState(rangeOf('month'));
+  const [preset, setPreset] = useState<RangePreset>(DEFAULT_RANGE_PRESET);
+  const [range, setRange] = useState(rangeOf(DEFAULT_RANGE_PRESET));
   const { data } = useLive(async () => {
     const [nets, exp] = await Promise.all([
       (await getLedgerRepository()).nets(biz.bid, range, null, null, biz.division),
@@ -445,7 +443,6 @@ export function ProfitLossScreen() {
   return (
     <Screen title={t('pnl_title')} actions={p ? <HeaderButton icon="file-pdf-box" label={t('action_export_pdf')}
       onPress={() => sharePdf('Profit-and-loss', reportHtml(biz.business, t('pnl_title'), `${f.day(range.start)} – ${f.day(range.end)}`, [{ label: '' }, { label: t('field_amount'), right: true }], lines.map(([l, v]) => [l.trim(), csvMoney(v)]), null, t))} /> : null}>
-      <DivisionBar />
       <RangeFilter preset={preset} range={range} onChange={(pp, r) => { setPreset(pp); setRange(r); }} />
       {p ? <Card>{lines.map(([l, v, b], i) => <KV key={i} label={l} value={f.money(v)} bold={b} tone={b ? (v < 0 ? 'negative' : 'positive') : undefined} />)}</Card> : <LoadingView />}
       <Banner icon="information-outline" text={t('pnl_note')} />
@@ -463,7 +460,6 @@ export function BalanceSheetScreen() {
   const b = data;
   return (
     <Screen title={t('balance_sheet_title')}>
-      <DivisionBar note />
       <DateField label={t('label_as_of_date')} value={day} onChange={setDay} />
       {b ? (
         <>

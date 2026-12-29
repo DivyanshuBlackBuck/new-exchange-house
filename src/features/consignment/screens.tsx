@@ -1,3 +1,4 @@
+import { useLocalName } from '@/localization/dynamic';
 import React, { useState } from 'react';
 import { View } from 'react-native';
 import { Button, Dialog, Portal, Text } from 'react-native-paper';
@@ -8,7 +9,6 @@ import {
 } from '@/components/kit';
 import { EmptyState, ErrorBanner, Field, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
 import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
-import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository } from '@/repositories';
 import { CONDITIONS, type Condition } from '@/features/documents/types';
@@ -24,6 +24,7 @@ const tone = (s: ConsignmentStatus) =>
   s === 'settled' ? 'positive' : s === 'sold_unpaid' || s === 'partly_paid' ? 'warning' : s === 'voided' || s === 'returned' ? 'neutral' : 'neutral';
 
 export function ConsignmentsScreen() {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
@@ -41,14 +42,13 @@ export function ConsignmentsScreen() {
     <Screen title={t('consignments_title')}
       fab={biz.can('manage_consignment') ? <Fab icon="plus" label={t('action_accept_consignment')} onPress={() => router.push('/consignment-new')} /> : null}>
       <Banner icon="information-outline" text={t('consignment_explainer')} />
-      <DivisionBar />
       <ChipTabs value={filter} onChange={setFilter} options={[
         { value: 'open', label: t('filter_open') }, ...(fin ? [{ value: 'payable' as const, label: t('filter_owner_payable') }] : []), { value: 'all', label: t('filter_all') },
       ]} />
       {!data ? <LoadingView /> : (
         <ListCard items={rows} keyOf={(s) => s.doc.id} empty={<EmptyState title={t('empty_consignments')} body={t('empty_consignments_body')} icon="handshake-outline" />}
           render={(s) => (
-            <ListRow icon="handshake-outline" title={(s.doc.body as { productName: string }).productName}
+            <ListRow icon="handshake-outline" title={ln((s.doc.body as { productName: string }).productName)}
               subtitle={`${(s.doc.body as { ownerName: string }).ownerName} · ${t(`cstatus_${s.status}`)}`}
               right={fin && s.outstanding ? f.money(s.outstanding) : undefined} rightSub={fin && s.outstanding ? t('label_owner_due') : undefined}
               tone={s.outstanding > 0 ? 'warning' : undefined} strike={s.status === 'voided'}

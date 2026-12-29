@@ -52,6 +52,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     predictiveBackGestureEnabled: false,
   },
   plugins: [
+    // Keep rules so the shrunk (R8) release APK does not crash on start — see the plugin file.
+    './plugins/withReleaseKeepRules',
     'expo-router',
     'expo-sqlite',
     'expo-background-task',

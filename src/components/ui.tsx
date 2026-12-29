@@ -3,7 +3,7 @@ import { ActivityIndicator, StyleSheet, View, type StyleProp, type ViewStyle } f
 import { Button, Dialog, HelperText, Icon, Portal, Surface, Text, TextInput, type TextInputProps } from 'react-native-paper';
 import Animated, { FadeIn, FadeOut } from 'react-native-reanimated';
 import { useTranslation } from 'react-i18next';
-import { radius, space, useAppTheme } from '@/theme/theme';
+import { radius, space, useAppTheme, tracking } from '@/theme/theme';
 import { CountUp, Floating, PressableScale, SkeletonList, haptic } from './motion';
 import type { ValidationReason } from '@/utils/validators';
 import type { AppError } from '@/types/models';
@@ -110,7 +110,7 @@ export function PrimaryButton({ children, loading, disabled, onPress, icon, styl
       icon={icon}
       style={[{ borderRadius: radius.sm + 2 }, style]}
       contentStyle={{ minHeight: 54 }}
-      labelStyle={{ fontSize: 15.5, fontWeight: '700', letterSpacing: 0.2 }}
+      labelStyle={{ fontSize: 15.5, fontWeight: '700', letterSpacing: tracking(0.2) }}
       testID={testID}
     >
       {children}
@@ -161,7 +161,7 @@ export function StatCard({ label, value, icon, tone = 'neutral', style, amount, 
           {value}
         </Text>
       )}
-      {hint ? <Text variant="bodySmall" numberOfLines={1} style={{ color: theme.colors.onSurfaceVariant, marginTop: 2 }}>{hint}</Text> : null}
+      {hint ? <Text variant="bodySmall" numberOfLines={2} style={{ color: theme.colors.onSurfaceVariant, marginTop: 2 }}>{hint}</Text> : null}
     </View>
   );
   return onPress ? <PressableScale onPress={onPress} scaleTo={0.97}>{body}</PressableScale> : body;

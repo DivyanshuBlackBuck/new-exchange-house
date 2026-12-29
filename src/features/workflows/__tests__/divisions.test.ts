@@ -22,6 +22,7 @@ import { recordExpense, recordSharedExpense, transferMoney } from '../money';
 import { reverseEntry, voidDocument } from '../documents';
 import { balances } from '../balances';
 import { assignDivision } from '@/features/divisions/assign';
+import { computeAlerts } from '@/features/alerts/alerts';
 import type { Ctx } from '../context';
 
 const line = (productId: string, qty: number, unit: number) => ({ productId, qty, unitPaise: rs(unit), discountPaise: 0, taxBps: 0 });
@@ -271,6 +272,17 @@ describe('reports per division', () => {
     expect(sn.rows.map((x) => x.name)).toEqual(['Sofa']);
     expect(so.totalValue).toBe(rs(300));
     expect(sn.totalValue + so.totalValue).toBe(position(await nets(t, null)).inventoryValue);
+  });
+
+  it('alerts follow the furniture mode: no Old furniture alert in New mode and vice versa', async () => {
+    const t = await setup();
+    await t.product('Sofa', 2_000, 1_000, 0);
+    must(await saveProduct(t.old, { opId: 'b', data: { ...emptyProduct(), name: 'Bed', pricePaise: rs(900), costPaise: rs(300), ownership: 'new' }, openingQty: 0 }));
+    const names = async (division: 'NEW' | 'OLD' | null) =>
+      (await computeAlerts(t.repo, 'b1', TODAY, { lowStockThreshold: 2, financial: true, orders: true, division })).map((a) => a.name).sort();
+    expect(await names('NEW')).toEqual(['Sofa']);
+    expect(await names('OLD')).not.toContain('Sofa');
+    expect(await names(null)).toContain('Sofa');
   });
 });
 

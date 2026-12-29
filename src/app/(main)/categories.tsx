@@ -1,1 +1,1 @@
-export { CategoriesScreen as default } from '@/features/inventory/screens';
+export { CategoriesScreen as default } from '@/features/inventory/CategoriesScreen';

@@ -1,3 +1,4 @@
+import type { LocalNames } from '@/localization/dynamic';
 import type { Paise } from '@/utils/money';
 import type { EpochDay } from '@/utils/dates';
 import type { Payment } from '@/features/accounting/postingRules';
@@ -239,8 +240,14 @@ export interface ProductData {
   division?: Division | null;
   /** OLD-division items: purchased / under repair / ready for sale / reserved. */
   itemStatus?: (typeof ITEM_STATUSES)[number];
+  /** Name / description per language (optional; `name` / `description` stay the original values). */
+  names?: LocalNames; descriptions?: LocalNames;
 }
-export interface CategoryData { name: string; parentId: string | null }
+export interface CategoryData {
+  name: string; parentId: string | null; /** Optional note shown on the category list. */ description?: string;
+  /** Name / description per language (optional; `name` stays the original value). */
+  names?: LocalNames; descriptions?: LocalNames;
+}
 export interface PartyData {
   name: string;
   /** Primary role (kept for compatibility); `roles` lists every role the party has. */

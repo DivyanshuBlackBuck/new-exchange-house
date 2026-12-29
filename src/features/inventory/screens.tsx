@@ -4,12 +4,11 @@ import { Button, Icon, IconButton, Text } from 'react-native-paper';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useTranslation } from 'react-i18next';
 import {
-  ActionBar, Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, Fab, HeaderButton, KV, SearchField, SummaryStrip, TimelineRow, ListCard, ListRow, NoAccess, PickerDialog, QtyStepper, Screen, SelectField, StatusChip,
+  ActionBar, Banner, Card, ChipTabs, DateField, DivisionChip, DivisionPicker, Fab, HeaderButton, KV, SearchField, SummaryStrip, TimelineRow, NoAccess, PickerDialog, QtyStepper, Screen, SelectField, StatusChip,
   money0, toInput, useFmt, useSnack,
 } from '@/components/kit';
 import { ConfirmDialog, EmptyState, ErrorBanner, Field, LoadingView, MoneyField, PrimaryButton, useErrorText } from '@/components/ui';
 import { useBiz, useOperationId, useTxDivision } from '@/hooks/useBiz';
-import { DivisionBar } from '@/components/DivisionBar';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository } from '@/repositories';
 import { type AdjustmentReason, type Condition, type ProductData, ADJUSTMENT_REASONS, CONDITIONS, ITEM_STATUSES } from '@/features/documents/types';
@@ -20,6 +19,8 @@ import { pickPhoto, deleteLocalFile } from '@/services/files';
 import { AppError } from '@/types/models';
 import { formatCompact, mul } from '@/utils/money';
 import { FadeInItem } from '@/components/motion';
+import { type Bilingual, BilingualField, fromBilingual, toBilingual } from '@/components/BilingualField';
+import { searchNames, useLocalName } from '@/localization/dynamic';
 import { Meter } from '@/components/charts';
 import type { Division } from '@/features/accounting/ledger';
 import { todayEpochDay } from '@/utils/dates';
@@ -30,15 +31,19 @@ export const taxLabel = (bps: number) => `${bps / 100}%`;
 
 /** Stock tab: searchable product list with stock and filters. */
 export function ProductsScreen() {
+  const ln = useLocalName();
+  const catName = (id: string | null) => { const c = id ? data?.cats.get(id) : undefined; return c ? ln(c.name, c.names) : undefined; };
   const { t } = useTranslation();
   const f = useFmt();
   const biz = useBiz();
   const [q, setQ] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
+  // A type filter that does not exist in the current furniture mode falls back to All (no stale empty list).
+  if ((filter === 'second_hand' && biz.division === 'NEW') || (filter === 'new' && biz.division === 'OLD')) setFilter('all');
   const { data, error, reload } = useLive(async () => {
     const repo = await getBusinessRepository();
     const [products, stock, cats] = await Promise.all([repo.listRecords(biz.bid, 'product', { division: biz.division }), repo.stockMap(biz.bid), repo.listRecords(biz.bid, 'category')]);
-    return { products, stock, cats: new Map(cats.map((c) => [c.id, c.data.name])) };
+    return { products, stock, cats: new Map(cats.map((c) => [c.id, c.data])) };
   }, [biz.bid, biz.division]);
   const rows = useMemo(() => {
     if (!data) return [];
@@ -49,7 +54,8 @@ export function ProductsScreen() {
       if (filter === 'inactive') { if (p.active) return false; } else if (!p.active) return false;
       if (filter === 'low' && !low) return false;
       if ((filter === 'new' || filter === 'second_hand' || filter === 'consignment') && p.data.ownership !== filter) return false;
-      return !s || `${p.data.name} ${p.data.sku} ${p.data.barcode} ${data.cats.get(p.data.categoryId ?? '') ?? ''}`.toLowerCase().includes(s);
+      const c = data.cats.get(p.data.categoryId ?? '');
+      return !s || `${searchNames(p.data.name, p.data.names)} ${p.data.sku} ${p.data.barcode} ${c ? searchNames(c.name, c.names) : ''}`.toLowerCase().includes(s);
     });
   }, [data, q, filter, biz.business.lowStockThreshold]);
   if (!biz.can('view_inventory')) return <NoAccess />;
@@ -74,7 +80,6 @@ export function ProductsScreen() {
           contentContainerStyle={{ paddingHorizontal: space.lg, paddingBottom: 120, gap: space.sm }}
           ListHeaderComponent={
             <View style={{ gap: space.md, marginBottom: space.sm }}>
-              <DivisionBar />
               <SummaryStrip items={[
                 { label: t('metric_items_in_stock'), value: String(active.filter((p) => (data.stock.get(p.id) ?? 0) > 0).length) },
                 { label: t('metric_units_in_stock'), value: String(units) },
@@ -82,7 +87,7 @@ export function ProductsScreen() {
               ]} />
               <SearchField value={q} onChangeText={setQ} placeholder={t('search_products')} />
               <ChipTabs value={filter} onChange={setFilter} options={[
-                { value: 'all', label: t('filter_all') }, { value: 'new', label: t('ownership_new') }, { value: 'second_hand', label: t('ownership_second_hand') },
+                { value: 'all', label: t('filter_all') }, ...(biz.division !== 'OLD' ? [{ value: 'new' as const, label: t('ownership_new') }] : []), ...(biz.division !== 'NEW' ? [{ value: 'second_hand' as const, label: t('ownership_second_hand') }] : []),
                 { value: 'consignment', label: t('ownership_consignment') }, { value: 'low', label: lowCount ? `${t('filter_low_stock')} · ${lowCount}` : t('filter_low_stock'), icon: 'alert-outline' },
                 { value: 'inactive', label: t('filter_inactive') },
               ]} />
@@ -95,8 +100,8 @@ export function ProductsScreen() {
             const low = p.data.ownership === 'new' && qty <= lowAt;
             return (
               <FadeInItem index={index}>
-                <ProductCard name={p.data.name} division={p.division ?? null} showDivision={!biz.division}
-                  meta={[p.data.sku, data.cats.get(p.data.categoryId ?? ''), t(`ownership_${p.data.ownership}`)].filter(Boolean).join(' · ')}
+                <ProductCard name={ln(p.data.name, p.data.names)} division={p.division ?? null} showDivision={!biz.division}
+                  meta={[p.data.sku, catName(p.data.categoryId), t(`ownership_${p.data.ownership}`)].filter(Boolean).join(' · ')}
                   icon={p.data.ownership === 'consignment' ? 'handshake-outline' : p.data.ownership === 'second_hand' ? 'recycle' : 'sofa-outline'}
                   price={f.money(p.data.pricePaise)} qty={qty} lowAt={p.data.ownership === 'new' ? lowAt : 0}
                   status={!p.active ? { label: t('filter_inactive'), tone: 'neutral' }
@@ -145,6 +150,7 @@ function ProductCard({ name, meta, icon, price, qty, lowAt, status, division, sh
 }
 
 export function ProductDetailScreen() {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const theme = useAppTheme();
   const f = useFmt();
@@ -159,14 +165,15 @@ export function ProductDetailScreen() {
   const { data } = useLive(async () => {
     const repo = await getBusinessRepository();
     const p = await repo.getRecord<'product'>(id);
-    if (!p) return { p: null };
+    // A product outside the app-wide furniture mode is not shown, even from an old link.
+    if (!p || (biz.division && p.division !== biz.division)) return { p: null };
     const [qty, moves, files, cat, source] = await Promise.all([
       repo.stockOf(biz.bid, id), repo.productMovements(biz.bid, id), repo.filesFor('product', id),
       p.data.categoryId ? repo.getRecord<'category'>(p.data.categoryId) : null,
       p.data.sourcePartyId ? repo.getRecord<'party'>(p.data.sourcePartyId) : null,
     ]);
     return { p, qty, moves, files, cat, source };
-  }, [id, biz.bid]);
+  }, [id, biz.bid, biz.division]);
   if (!biz.can('view_inventory')) return <NoAccess />;
   if (!data) return <LoadingView />;
   if (!data.p) return <Screen title={t('product_title')}><EmptyState title={t('not_found')} body="" /></Screen>;
@@ -197,13 +204,13 @@ export function ProductDetailScreen() {
   const lowAt = p.data.ownership === 'new' ? (p.data.lowStock ?? biz.business.lowStockThreshold) : 0;
   const stockColor = qty <= 0 ? theme.colors.error : lowAt && qty <= lowAt ? theme.ext.warning : theme.ext.success;
   const actions = [
-    biz.can('manage_sales') && p.active && qty > 0 ? { key: 'sell', icon: 'point-of-sale', label: t('action_sell'), primary: true, onPress: () => router.push({ pathname: '/pos', params: { add: id } }) } : null,
+    biz.can('manage_sales') && p.active && qty > 0 ? { key: 'sell', icon: 'point-of-sale', label: t('action_sell'), primary: true, onPress: () => router.push({ pathname: '/sale-new', params: { add: id } }) } : null,
     canEdit && p.data.ownership !== 'consignment' ? { key: 'adj', icon: 'tune-vertical', label: t('action_adjust_stock'), onPress: () => router.push({ pathname: '/stock-adjust', params: { productId: id } }) } : null,
     usedItem && canItem && qty > 0 && biz.can('manage_purchases') ? { key: 'rep', icon: 'hammer-wrench', label: t('action_refurbish'), onPress: () => router.push({ pathname: '/refurbish', params: { productId: id } }) } : null,
     p.data.consignmentId ? { key: 'con', icon: 'handshake-outline', label: t('consignment_title'), onPress: () => router.push({ pathname: '/consignment/[id]', params: { id: p.data.consignmentId! } }) } : null,
   ].filter((a): a is NonNullable<typeof a> => !!a);
   return (
-    <Screen title={p.data.name} subtitle={[t(`ownership_${p.data.ownership}`), data.cat?.data.name].filter(Boolean).join(' · ')}
+    <Screen title={ln(p.data.name, p.data.names)} subtitle={[t(`ownership_${p.data.ownership}`), data.cat ? ln(data.cat.data.name, data.cat.data.names) : null].filter(Boolean).join(' · ')}
       actions={canEdit ? <HeaderButton icon="pencil-outline" onPress={() => router.push({ pathname: '/product-edit', params: { id } })} label={t('action_edit')} /> : null}>
       <ErrorBanner message={et(err)} />
       {!p.active ? <Banner icon="archive-outline" text={t('product_inactive_note')} tone="warning" /> : null}
@@ -258,9 +265,9 @@ export function ProductDetailScreen() {
         <KV label={t('field_gst')} value={taxLabel(p.data.taxBps)} />
         {p.data.sku ? <KV label={t('field_sku')} value={p.data.sku} /> : null}
         {p.data.barcode ? <KV label={t('field_barcode')} value={p.data.barcode} /> : null}
-        {data.cat ? <KV label={t('field_category')} value={data.cat.data.name} /> : null}
+        {data.cat ? <KV label={t('field_category')} value={ln(data.cat.data.name, data.cat.data.names)} /> : null}
         {data.source ? <KV label={p.data.ownership === 'consignment' ? t('party_owner') : t('field_seller')} value={data.source.data.name} /> : null}
-        {p.data.description ? <Text variant="bodyMedium" style={{ marginTop: space.sm, color: theme.colors.onSurfaceVariant }}>{p.data.description}</Text> : null}
+        {p.data.description ? <Text variant="bodyMedium" style={{ marginTop: space.sm, color: theme.colors.onSurfaceVariant }}>{ln(p.data.description, p.data.descriptions)}</Text> : null}
       </Card>
 
       <Card title={t('product_photos')} right={canEdit ? (
@@ -312,7 +319,8 @@ export function ProductEditScreen() {
   const { id } = useLocalSearchParams<{ id?: string }>();
   const op = useOperationId();
   const tx = useTxDivision();
-  const [form, setForm] = useState<{ data: ProductData; price: string; cost: string; low: string; qty: number } | null>(null);
+  const [form, setForm] = useState<{ data: ProductData; price: string; cost: string; low: string; qty: number; name: Bilingual; desc: Bilingual } | null>(null);
+  const ln = useLocalName();
   const [date, setDate] = useState(todayEpochDay());
   const [pickCat, setPickCat] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -324,19 +332,21 @@ export function ProductEditScreen() {
   }, [id, biz.bid]);
   if (data && !form) {
     const d = data.p?.data ?? emptyProduct({ taxBps: biz.business.defaultTaxBps });
-    setForm({ data: d, price: toInput(d.pricePaise), cost: toInput(d.costPaise), low: d.lowStock === null ? '' : String(d.lowStock), qty: 0 });
+    setForm({ data: d, price: toInput(d.pricePaise), cost: toInput(d.costPaise), low: d.lowStock === null ? '' : String(d.lowStock), qty: 0,
+      name: toBilingual(d.name, d.names), desc: toBilingual(d.description, d.descriptions) });
   }
   if (!biz.can('manage_inventory') && !(id && biz.can('manage_purchases'))) return <NoAccess />;
   if (!form || !data) return <LoadingView />;
   const set = (patch: Partial<ProductData>) => setForm({ ...form, data: { ...form.data, ...patch } });
-  const catName = data.cats.find((c) => c.id === form.data.categoryId)?.data.name ?? t('none');
+  const cat = data.cats.find((c) => c.id === form.data.categoryId);
+  const catName = cat ? ln(cat.data.name, cat.data.names) : t('none');
   const isNew = !id;
   const showCost = biz.can('view_costs');
 
   const save = async () => {
     const e: Record<string, string> = {};
     const price = money0(form.price), cost = money0(form.cost);
-    if (!form.data.name.trim()) e.name = t('error_required');
+    if (!form.name.en.trim() && !form.name.hi.trim()) e.name = t('error_required');
     if (price === null) e.price = t('error_invalid_amount');
     if (cost === null) e.cost = t('error_invalid_amount');
     if (form.low.trim() && !/^\d{1,4}$/.test(form.low.trim())) e.low = t('error_invalid_format');
@@ -347,7 +357,11 @@ export function ProductEditScreen() {
     if (isNew && !tx.division) return;
     const r = await saveProduct(await biz.ctx(isNew ? tx.division : (data.p?.division ?? null)), {
       opId: op.id, id: id ?? null, openingQty: isNew ? form.qty : 0, date,
-      data: { ...form.data, pricePaise: price!, costPaise: cost!, lowStock: form.low.trim() ? Number(form.low) : null },
+      data: (() => {
+        // English + Hindi; the original single name/description stays in the language it was written in.
+        const n = fromBilingual(data.p?.data.name ?? '', form.name), dd = fromBilingual(data.p?.data.description ?? '', form.desc);
+        return { ...form.data, name: n.value, names: n.names, description: dd.value, descriptions: dd.names, pricePaise: price!, costPaise: cost!, lowStock: form.low.trim() ? Number(form.low) : null };
+      })(),
     });
     setSaving(false);
     if (r.ok) router.replace({ pathname: '/product/[id]', params: { id: r.value } });
@@ -361,7 +375,7 @@ export function ProductEditScreen() {
     <Screen title={isNew ? t('action_add_product') : t('product_edit')} footer={<PrimaryButton onPress={save} loading={saving} disabled={isNew && !tx.division}>{t('action_save')}</PrimaryButton>}>
       {isNew ? <DivisionPicker {...tx.picker} /> : <DivisionPicker value={data.p?.division ?? null} onChange={() => undefined} allowed={tx.allowed} locked />}
       <ErrorBanner message={et(err)} />
-      <Field label={t('field_product_name')} value={form.data.name} onChangeText={(v) => set({ name: v })} errorText={errors.name} autoFocus={isNew} />
+      <BilingualField label={t('field_product_name')} value={form.name} onChange={(v) => setForm({ ...form, name: v })} errorText={errors.name} autoFocus={isNew} maxLength={120} />
       <SelectField label={t('field_category')} value={catName} onPress={() => setPickCat(true)} />
       <View style={{ flexDirection: 'row', gap: space.sm }}>
         <Field style={{ flex: 1 }} label={t('field_sku')} value={form.data.sku} onChangeText={(v) => set({ sku: v })} autoCapitalize="characters" errorText={errors.sku} />
@@ -380,7 +394,7 @@ export function ProductEditScreen() {
         <Field style={{ flex: 1 }} label={t('field_low_stock_item')} value={form.low} onChangeText={(v) => setForm({ ...form, low: v.replace(/\D/g, '').slice(0, 4) })}
           keyboardType="number-pad" helper={t('field_low_stock_help', { arg1: biz.business.lowStockThreshold })} errorText={errors.low} />
       </View>
-      <Field label={t('field_description')} value={form.data.description} onChangeText={(v) => set({ description: v })} multiline errorText={errors.description} />
+      <BilingualField label={t('field_description')} value={form.desc} onChange={(v) => setForm({ ...form, desc: v })} multiline errorText={errors.description} />
       {isNew && biz.can('manage_inventory') ? (
         <Card title={t('opening_stock')}>
           <Text variant="bodySmall">{t('opening_stock_help')}</Text>
@@ -392,7 +406,7 @@ export function ProductEditScreen() {
         </Card>
       ) : null}
       <PickerDialog visible={pickCat} title={t('field_category')} onDismiss={() => setPickCat(false)}
-        items={[{ key: '', title: t('none') }, ...data.cats.map((c) => ({ key: c.id, title: c.data.name }))]}
+        items={[{ key: '', title: t('none') }, ...data.cats.map((c) => ({ key: c.id, title: ln(c.data.name, c.data.names), search: searchNames(c.data.name, c.data.names) }))]}
         onPick={(k) => { set({ categoryId: k || null }); setPickCat(false); }}
         onCreate={async (q) => {
           setPickCat(false);
@@ -404,47 +418,8 @@ export function ProductEditScreen() {
   );
 }
 
-export function CategoriesScreen() {
-  const { t } = useTranslation();
-  const biz = useBiz();
-  const et = useErrorText();
-  const op = useOperationId();
-  const [name, setName] = useState('');
-  const [editing, setEditing] = useState<string | null>(null);
-  const [err, setErr] = useState<AppError | null>(null);
-  const { data } = useLive(async () => {
-    const repo = await getBusinessRepository();
-    const [cats, products] = await Promise.all([repo.listRecords(biz.bid, 'category'), repo.listRecords(biz.bid, 'product', { activeOnly: true })]);
-    const count = new Map<string, number>();
-    for (const p of products) if (p.data.categoryId) count.set(p.data.categoryId, (count.get(p.data.categoryId) ?? 0) + 1);
-    return { cats, count };
-  }, [biz.bid]);
-  if (!biz.can('manage_inventory')) return <NoAccess />;
-  const save = async () => {
-    const r = await saveCategory(await biz.ctx(), op.id, editing, { name, parentId: null });
-    op.renew();
-    if (r.ok) { setName(''); setEditing(null); setErr(null); } else setErr(r.error);
-  };
-  return (
-    <Screen title={t('categories_title')}>
-      <ErrorBanner message={et(err)} />
-      <Card>
-        <Field label={editing ? t('category_rename') : t('action_add_category')} value={name} onChangeText={setName} />
-        <View style={{ flexDirection: 'row', gap: space.sm }}>
-          <PrimaryButton style={{ flex: 1 }} onPress={save} disabled={!name.trim()}>{t('action_save')}</PrimaryButton>
-          {editing ? <Button onPress={() => { setEditing(null); setName(''); }}>{t('action_cancel')}</Button> : null}
-        </View>
-      </Card>
-      <ListCard items={data?.cats ?? []} keyOf={(c) => c.id} empty={<EmptyState title={t('categories_empty')} body={t('categories_hint')} icon="shape-outline" />}
-        render={(c) => (
-          <ListRow title={c.data.name} subtitle={c.active ? t('label_products_count', { arg1: data?.count.get(c.id) ?? 0 }) : t('filter_inactive')} strike={!c.active}
-            onPress={() => { setEditing(c.id); setName(c.data.name); }} />
-        )} />
-    </Screen>
-  );
-}
-
 export function StockAdjustScreen() {
+  const ln = useLocalName();
   const { t } = useTranslation();
   const biz = useBiz();
   const et = useErrorText();
@@ -476,7 +451,7 @@ export function StockAdjustScreen() {
     if (r.ok) router.back(); else { op.renew(); setErr(r.error); }
   };
   return (
-    <Screen title={t('action_adjust_stock')} subtitle={data.p.data.name} footer={<PrimaryButton onPress={() => setConfirm(true)} loading={saving}>{t('action_save')}</PrimaryButton>}>
+    <Screen title={t('action_adjust_stock')} subtitle={ln(data.p.data.name, data.p.data.names)} footer={<PrimaryButton onPress={() => setConfirm(true)} loading={saving}>{t('action_save')}</PrimaryButton>}>
       <ErrorBanner message={et(err)} />
       <Card>
         <KV label={t('label_current_stock')} value={String(data.qty)} bold />
@@ -494,7 +469,7 @@ export function StockAdjustScreen() {
       <DateField label={t('field_date')} value={date} onChange={setDate} />
       <Field label={t('field_notes')} value={notes} onChangeText={setNotes} multiline />
       <Banner icon="information-outline" text={dir === 'remove' ? t('adjust_loss_note') : t('adjust_gain_note')} />
-      <ConfirmDialog visible={confirm} title={t('action_adjust_stock')} body={t('adjust_confirm', { arg1: delta > 0 ? `+${delta}` : String(delta), arg2: data.p.data.name })}
+      <ConfirmDialog visible={confirm} title={t('action_adjust_stock')} body={t('adjust_confirm', { arg1: delta > 0 ? `+${delta}` : String(delta), arg2: ln(data.p.data.name, data.p.data.names) })}
         onConfirm={save} onDismiss={() => setConfirm(false)} />
     </Screen>
   );

@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useLocalName } from '@/localization/dynamic';
+import React, { useEffect, useState, type ReactNode } from 'react';
 import { RefreshControl, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { Button, Dialog, Icon, Portal, Text } from 'react-native-paper';
 import { router, useFocusEffect } from 'expo-router';
@@ -6,10 +7,9 @@ import { setStatusBarStyle } from 'expo-status-bar';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import Svg, { Circle } from 'react-native-svg';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Avatar, DivisionChip, DivisionSwitcher, ListRow, useSyncRefresh } from '@/components/kit';
-import { CountUp, FadeInItem, PressableScale, PulseDot, Rise, SegmentedSlider } from '@/components/motion';
-import { AreaChart, BarChart, DonutChart, Legend, Meter, SplitMeter, Sparkline } from '@/components/charts';
+import { AppHeader, Avatar, DivisionChip, ListRow, useSyncRefresh } from '@/components/kit';
+import { CountUp, FadeInItem, PressableScale, Rise, SegmentedSlider } from '@/components/motion';
+import { AreaChart, BarChart, DonutChart, Legend, Meter, SplitMeter } from '@/components/charts';
 import { EmptyState, ErrorBanner, InfoCard, LoadingView } from '@/components/ui';
 import { LinearGradientBand } from '@/components/LinearGradientBand';
 import { alertTarget, alertText, useAlerts } from '@/features/admin/screens';
@@ -18,15 +18,17 @@ import { useLedgerQuery } from '@/hooks/useLedgerQuery';
 import { useLive } from '@/hooks/useLive';
 import { getBusinessRepository, getLedgerRepository } from '@/repositories';
 import { notifyDaily } from '@/services/notifications';
-import { useSyncStatus } from '@/services/sync/syncService';
 import { can } from '@/types/roles';
 import { formatCompact, formatINR, type Paise } from '@/utils/money';
 import { formatDay, toParts, todayEpochDay, toUtcDate } from '@/utils/dates';
-import { elevation, radius, space, useAppTheme } from '@/theme/theme';
+import { elevation, radius, space, useAppTheme, tracking } from '@/theme/theme';
 import { type DashboardData, type DashboardPeriod, PERIODS, loadDashboard } from './dashboardData';
 import type { TranslationKey } from '@/localization/i18n';
+import type { FurnitureMode } from '@/types/models';
 
 const periodLabel: Record<DashboardPeriod, TranslationKey> = { today: 'period_today', week: 'period_week', month: 'period_month', year: 'period_year' };
+const modeLabel: Record<FurnitureMode, TranslationKey> = { ALL: 'division_all', NEW: 'division_NEW', OLD: 'division_OLD' };
+const modeIcon: Record<FurnitureMode, string> = { ALL: 'store-outline', NEW: 'sofa-outline', OLD: 'history' };
 const fmt = (v: number) => formatINR(v);
 const MAX = 1100;
 
@@ -39,12 +41,10 @@ const MAX = 1100;
 export function DashboardScreen() {
   const { t, i18n } = useTranslation();
   const theme = useAppTheme();
-  const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const biz = useBiz();
   const { role, session, bid, uid } = biz;
-  const sync = useSyncStatus();
-  const [period, setPeriod] = useState<DashboardPeriod>('month');
+  const [period, setPeriod] = useState<DashboardPeriod>('today');
   const [help, setHelp] = useState(false);
   const [refreshing, refresh] = useSyncRefresh();
   const fin = can(role, 'view_financial_summary');
@@ -73,8 +73,6 @@ export function DashboardScreen() {
   const name = session.profile?.displayName || session.user.displayName || session.user.email;
   const hour = new Date().getHours();
   const greet = hour < 12 ? 'greeting_morning' : hour < 17 ? 'greeting_afternoon' : 'greeting_evening';
-  const headline = data ? (fin ? data.periodPnl.netProfit : data.periodActivity.salesValue) : 0;
-  const spark = useMemo(() => (data ? data.trend.map((p) => Math.max(0, p.revenue)) : []), [data]);
   const attention = alerts?.length ?? 0;
   // The hero is navy in both themes: light status-bar icons while the dashboard is showing.
   useFocusEffect(React.useCallback(() => {
@@ -83,53 +81,41 @@ export function DashboardScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
+      {/* Fixed app header (same height as every screen): avatar, greeting + shop name, alerts. Never scrolls. */}
+      <AppHeader flat
+        actions={
+          <PressableScale onPress={() => router.push('/alerts')} scaleTo={0.9} accessibilityLabel={t('alerts_title')} style={styles.heroIcon}>
+            <Icon source="bell-outline" size={20} color="#FFFFFF" />
+            {attention ? <View style={[styles.badge, { backgroundColor: theme.colors.error }]}><Text style={styles.badgeText}>{attention > 9 ? '9+' : attention}</Text></View> : null}
+          </PressableScale>
+        }>
+        <View style={styles.row}>
+          <PressableScale onPress={() => router.push('/settings')} scaleTo={0.94} accessibilityLabel={t('nav_settings')}
+            style={[styles.avatarRing, { borderColor: 'rgba(255,255,255,0.35)' }]}>
+            <Avatar name={name} size={38} />
+          </PressableScale>
+          <View style={{ flex: 1, minWidth: 0, marginLeft: space.md }}>
+            <Text variant="labelMedium" style={{ color: theme.ext.onHeroMuted }} numberOfLines={1}>{t(greet, { arg1: name.split(' ')[0] })}</Text>
+            <Text variant="titleLarge" numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75} style={{ color: theme.ext.onHero, fontWeight: '800' }}>{session.business!.name}</Text>
+          </View>
+        </View>
+      </AppHeader>
       <ScrollView contentContainerStyle={{ paddingBottom: 120 }} showsVerticalScrollIndicator={false}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} progressViewOffset={insets.top} colors={[theme.colors.primary]} progressBackgroundColor={theme.colors.surface} />}>
-        {/* ---------- Hero ---------- */}
-        <View style={[styles.hero, { paddingTop: insets.top + space.sm }]}>
-          <LinearGradientBand height={460} />
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} colors={[theme.colors.primary]} progressBackgroundColor={theme.colors.surface} />}>
+        {/* ---------- Hero (scrolls with the page) ---------- */}
+        <View style={[styles.hero, { paddingTop: space.xs }]}>
+          <LinearGradientBand height={400} vertical />
           <HeroDecor />
           <View style={styles.wrap}>
-            <View style={styles.row}>
-              <PressableScale onPress={() => router.push('/settings')} scaleTo={0.94} accessibilityLabel={t('nav_settings')}
-                style={[styles.avatarRing, { borderColor: 'rgba(255,255,255,0.35)' }]}>
-                <Avatar name={name} size={38} />
-              </PressableScale>
-              <View style={{ flex: 1, marginLeft: space.md }}>
-                <Text variant="labelMedium" style={{ color: theme.ext.onHeroMuted }} numberOfLines={1}>{t(greet, { arg1: name.split(' ')[0] })}</Text>
-                <Text variant="titleLarge" numberOfLines={1} style={{ color: theme.ext.onHero, fontWeight: '800' }}>{session.business!.name}</Text>
-              </View>
-              <SyncPill sync={sync} t={t} />
-              <PressableScale onPress={() => router.push('/alerts')} scaleTo={0.9} accessibilityLabel={t('alerts_title')} style={styles.heroIcon}>
-                <Icon source="bell-outline" size={20} color="#FFFFFF" />
-                {attention ? <View style={[styles.badge, { backgroundColor: theme.colors.error }]}><Text style={styles.badgeText}>{attention > 9 ? '9+' : attention}</Text></View> : null}
-              </PressableScale>
-            </View>
-
-            <View style={{ marginTop: space.lg }}>
-              <DivisionSwitcher value={biz.view} views={biz.views} onChange={biz.setView} onDark compact />
-              {biz.views.length === 1 ? <View style={{ alignSelf: 'flex-start' }}><DivisionChip division={biz.allowed[0]} /></View> : null}
-            </View>
-
-            <View style={[styles.row, { marginTop: space.lg, alignItems: 'flex-end' }]}>
-              <View style={{ flex: 1 }}>
-                <Text variant="labelLarge" style={{ color: theme.ext.onHeroMuted }}>
-                  {t(fin ? 'hero_net_profit' : 'hero_sales', { arg1: t(periodLabel[period]) })}
-                </Text>
-                {data ? (
-                  <CountUp value={headline} format={fmt} variant="displayMedium" style={{ color: theme.ext.onHero, marginTop: 2 }} />
-                ) : <View style={{ height: 46 }} />}
-                {data && fin ? (
-                  <Text variant="labelMedium" style={{ color: theme.ext.onHeroMuted, marginTop: 2 }}>
-                    {t('hero_margin', { arg1: data.periodPnl.revenue > 0 ? `${Math.round((data.periodPnl.netProfit / data.periodPnl.revenue) * 100)}%` : '—', arg2: formatCompact(data.periodPnl.revenue) })}
-                  </Text>
-                ) : null}
-              </View>
-              {spark.some((v) => v > 0) ? <Sparkline values={spark} color={theme.ext.accent} width={96} height={40} /> : null}
-            </View>
+            {/* The furniture mode is set once for the whole app (owner: Settings); here it is only shown. */}
+            <PressableScale disabled={!can(role, 'manage_business_settings')} onPress={() => router.push('/settings')} scaleTo={0.96}
+              accessibilityLabel={t('furniture_mode_showing', { arg1: t(modeLabel[biz.view]) })} style={styles.modePill}>
+              <Icon source={modeIcon[biz.view]} size={16} color={theme.ext.onHero} />
+              <Text variant="labelLarge" style={{ color: theme.ext.onHero, fontWeight: '700' }}>{t(modeLabel[biz.view])}</Text>
+            </PressableScale>
 
             <View style={{ marginTop: space.lg, marginBottom: space.xxl + space.xl }}>
-              <SegmentedSlider compact onDark value={period} onChange={setPeriod} options={PERIODS.map((pp) => ({ value: pp, label: t(periodLabel[pp]) }))} />
+              <SegmentedSlider compact onDark fit value={period} onChange={setPeriod} options={PERIODS.map((pp) => ({ value: pp, label: t(pp === 'year' ? 'period_year_short' : periodLabel[pp]) }))} />
             </View>
           </View>
         </View>
@@ -157,23 +143,11 @@ export function DashboardScreen() {
 function HeroDecor() {
   return (
     <Svg style={StyleSheet.absoluteFill} pointerEvents="none">
-      <Circle cx="92%" cy="8%" r="120" fill="rgba(255,255,255,0.06)" />
-      <Circle cx="102%" cy="38%" r="70" fill="rgba(54,198,188,0.12)" />
+      {/* Kept clear of the top edge, so nothing is cut off where the band meets the fixed header. */}
+      <Circle cx="96%" cy="62%" r="90" fill="rgba(255,255,255,0.06)" />
+      <Circle cx="104%" cy="86%" r="55" fill="rgba(54,198,188,0.12)" />
       <Circle cx="-6%" cy="72%" r="110" fill="rgba(255,255,255,0.045)" />
     </Svg>
-  );
-}
-
-function SyncPill({ sync, t }: { sync: ReturnType<typeof useSyncStatus.getState>; t: TFunction }) {
-  const s = sync.running ? { icon: 'cloud-sync-outline', label: t('sync_short_running'), dot: '#FBBF24' }
-    : sync.failed > 0 ? { icon: 'cloud-alert-outline', label: String(sync.failed), dot: '#F87171' }
-      : sync.pending > 0 ? { icon: 'cloud-upload-outline', label: String(sync.pending), dot: '#FBBF24' }
-        : { icon: 'cloud-check-outline', label: t('sync_short_ok'), dot: '#34D399' };
-  return (
-    <PressableScale onPress={() => router.push('/settings')} scaleTo={0.94} style={styles.syncPill} accessibilityLabel={s.label}>
-      <PulseDot color={s.dot} size={7} active={sync.running || sync.pending > 0} />
-      <Text variant="labelMedium" style={{ color: '#FFFFFF', marginLeft: 6, fontWeight: '600' }} numberOfLines={1}>{s.label}</Text>
-    </PressableScale>
   );
 }
 
@@ -189,11 +163,12 @@ function Body({ data, fin, period, lang, t, biz, alerts, unclassified, wide, onH
     <View style={{ gap: space.lg }}>
       {/* KPI panel: one surface, four figures with different weights (not four identical cards). */}
       <Rise order={order++}>
-        <View style={[styles.panel, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[2]]}>
-          <View style={styles.row}>
-            <Text variant="titleSmall" style={{ flex: 1, color: theme.colors.onSurfaceVariant }}>{t('section_period_summary', { arg1: t(periodLabel[period]) })}</Text>
+        {/* Period summary: every figure in its own card (2 × 2). The heading sits on the navy band. */}
+        <View style={{ gap: space.sm }}>
+          <View style={[styles.row, { paddingHorizontal: space.xs }]}>
+            <Text variant="titleSmall" style={{ flex: 1, color: theme.ext.onHero, fontWeight: '700' }}>{t('section_period_summary', { arg1: t(periodLabel[period]) })}</Text>
             <PressableScale onPress={onHelp} scaleTo={0.9} accessibilityLabel={t('metrics_help_title')} hapticOnPress={false}>
-              <Icon source="information-outline" size={18} color={theme.colors.onSurfaceVariant} />
+              <Icon source="information-outline" size={18} color={theme.ext.onHero} />
             </PressableScale>
           </View>
           <View style={styles.kpiGrid}>
@@ -202,7 +177,6 @@ function Body({ data, fin, period, lang, t, biz, alerts, unclassified, wide, onH
             {fin ? <Kpi label={t('metric_purchases')} value={a.purchasesValue} icon="cart-outline" color={theme.ext.chart[1]} big onPress={() => router.push('/purchases')} />
               : <Kpi label={t('metric_cash_received')} value={a.cashReceived} icon="cash-check" color={theme.ext.success} big />}
           </View>
-          <View style={[styles.hair, { backgroundColor: theme.colors.outlineVariant }]} />
           <View style={styles.kpiGrid}>
             {fin ? <Kpi label={t('metric_expenses')} value={a.expenses} icon="trending-down" color={theme.ext.chart[2]} onPress={() => router.push('/expenses')} />
               : <Kpi label={t('metric_transactions')} value={a.transactionCount} icon="swap-horizontal" color={theme.ext.chart[3]} count />}
@@ -264,17 +238,17 @@ function Kpi({ label, value, icon, color, big, caption, count, onPress }: {
 }) {
   const theme = useAppTheme();
   const body = (
-    <View style={{ paddingVertical: space.sm }}>
+    <View style={[styles.kpiCard, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[1]]}>
       <View style={styles.row}>
         <View style={[styles.kpiIcon, { backgroundColor: color + '1C' }]}><Icon source={icon} size={15} color={color} /></View>
-        <Text variant="labelMedium" numberOfLines={1} style={{ flex: 1, color: theme.colors.onSurfaceVariant, marginLeft: space.sm }}>{label}</Text>
+        <Text variant="labelMedium" numberOfLines={2} textBreakStrategy="simple" style={{ flex: 1, color: theme.colors.onSurfaceVariant, marginLeft: space.sm }}>{label}</Text>
       </View>
       <CountUp value={value} format={count ? (v) => String(Math.round(v)) : fmt} variant={big ? 'headlineSmall' : 'titleLarge'}
         style={{ marginTop: space.sm, color: theme.colors.onSurface, fontWeight: big ? '800' : '700' }} />
       {caption ? <Text variant="bodySmall" numberOfLines={1} style={{ color: theme.colors.onSurfaceVariant, marginTop: 1 }}>{caption}</Text> : null}
     </View>
   );
-  return <View style={{ flex: 1 }}>{onPress ? <PressableScale onPress={onPress} scaleTo={0.97} hapticOnPress={false}>{body}</PressableScale> : body}</View>;
+  return <View style={{ flex: 1, minWidth: 0 }}>{onPress ? <PressableScale onPress={onPress} scaleTo={0.97} hapticOnPress={false} style={{ flex: 1 }}>{body}</PressableScale> : body}</View>;
 }
 
 function Panel({ title, caption, right, children, flush }: { title: string; caption?: string; right?: ReactNode; children: ReactNode; flush?: boolean }) {
@@ -283,7 +257,7 @@ function Panel({ title, caption, right, children, flush }: { title: string; capt
     <View style={[styles.panel, { padding: flush ? 0 : space.lg, backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[1]]}>
       <View style={[styles.row, { marginBottom: space.md, padding: flush ? space.lg : 0, paddingBottom: 0 }]}>
         <View style={{ flex: 1 }}>
-          <Text variant="titleMedium" style={{ fontWeight: '800', letterSpacing: -0.2 }}>{title}</Text>
+          <Text variant="titleMedium" style={{ fontWeight: '800', letterSpacing: tracking(-0.2) }}>{title}</Text>
           {caption ? <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: 1 }}>{caption}</Text> : null}
         </View>
         {right}
@@ -338,14 +312,15 @@ function QuickActions({ data, biz, t }: { data: DashboardData; biz: ReturnType<t
   const tints = theme.ext.chart;
   return (
     <View>
-      <Text variant="titleMedium" style={{ fontWeight: '800', marginBottom: space.sm, letterSpacing: -0.2 }}>{t('section_quick_actions')}</Text>
+      <Text variant="titleMedium" style={{ fontWeight: '800', marginBottom: space.sm, letterSpacing: tracking(-0.2) }}>{t('section_quick_actions')}</Text>
       <View style={styles.qaGrid}>
         {items.map((q, i) => (
           <PressableScale key={q.key} onPress={q.onPress} scaleTo={0.92} style={styles.qa} accessibilityLabel={q.label}>
             <View style={[styles.qaIcon, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow }, elevation[1]]}>
               <Icon source={q.icon} size={22} color={tints[i % tints.length]} />
             </View>
-            <Text variant="labelMedium" numberOfLines={2} style={{ textAlign: 'center', marginTop: 6, color: theme.colors.onSurface, fontWeight: '600' }}>{q.label}</Text>
+            {/* Full tile width (not the text's own measured width, which Android under-measures for Hindi). */}
+            <Text variant="labelMedium" numberOfLines={2} textBreakStrategy="simple" style={{ alignSelf: 'stretch', textAlign: 'center', marginTop: 6, color: theme.colors.onSurface, fontWeight: '600' }}>{q.label}</Text>
           </PressableScale>
         ))}
       </View>
@@ -440,6 +415,7 @@ function Compare({ data, t }: { data: DashboardData; t: TFunction }) {
 
 /** Inventory overview: stock value split, items and units in stock, and the items running low. */
 function Inventory({ data, fin, t, biz, alerts }: { data: DashboardData; fin: boolean; t: TFunction; biz: ReturnType<typeof useBiz>; alerts: NonNullable<ReturnType<typeof useAlerts>['data']> }) {
+  const ln = useLocalName();
   const theme = useAppTheme();
   const { data: inv } = useLive(async () => {
     const repo = await getBusinessRepository();
@@ -483,7 +459,7 @@ function Inventory({ data, fin, t, biz, alerts }: { data: DashboardData; fin: bo
           {lows.map((l) => (
             <PressableScale key={l.targetId} onPress={() => router.push(alertTarget(l))} scaleTo={0.98} hapticOnPress={false}>
               <View style={styles.row}>
-                <Text variant="bodyMedium" numberOfLines={1} style={{ flex: 1 }}>{l.name}</Text>
+                <Text variant="bodyMedium" numberOfLines={1} style={{ flex: 1 }}>{ln(l.name)}</Text>
                 <Text variant="labelLarge" style={{ color: (l.qty ?? 0) <= 0 ? theme.colors.error : theme.ext.warning, fontWeight: '700' }}>
                   {(l.qty ?? 0) <= 0 ? t('status_out_of_stock') : t('label_in_stock', { arg1: l.qty })}
                 </Text>
@@ -570,7 +546,7 @@ function quickActions(role: ReturnType<typeof useBiz>['role'], biz: ReturnType<t
   const go = (pathname: string, params?: Record<string, string>) => () => router.push({ pathname: pathname as never, params });
   const old = biz.view === 'OLD', neu = biz.view === 'NEW';
   return [
-    { key: 'sale', show: can(role, 'manage_sales'), icon: 'point-of-sale', label: t('qa_new_sale'), onPress: go('/pos') },
+    { key: 'sale', show: can(role, 'manage_sales'), icon: 'point-of-sale', label: t('qa_new_sale'), onPress: go('/sale-new') },
     { key: 'recv', show: can(role, 'receive_payments'), icon: 'cash-plus', label: t('qa_receive'), onPress: go('/payment', { mode: 'receive' }) },
     { key: 'pur', show: can(role, 'manage_purchases') && !old, icon: 'cart-arrow-down', label: t('qa_purchase'), onPress: go('/purchase-new') },
     { key: 'used', show: can(role, 'manage_purchases') && !neu && biz.allowed.includes('OLD'), icon: 'recycle', label: t('action_buy_used'), onPress: go('/second-hand-new') },
@@ -606,12 +582,13 @@ const styles = StyleSheet.create({
   wrap: { width: '100%', maxWidth: MAX, alignSelf: 'center', paddingHorizontal: space.lg },
   row: { flexDirection: 'row', alignItems: 'center' },
   avatarRing: { borderWidth: 2, borderRadius: 18, padding: 1 },
+  modePill: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', gap: 6, height: 32, paddingHorizontal: 12, borderRadius: radius.pill, backgroundColor: 'rgba(255,255,255,0.14)' },
   heroIcon: { width: 40, height: 40, borderRadius: 14, backgroundColor: 'rgba(255,255,255,0.14)', alignItems: 'center', justifyContent: 'center', marginLeft: space.sm },
   badge: { position: 'absolute', top: -3, right: -3, minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 4, alignItems: 'center', justifyContent: 'center' },
   badgeText: { color: '#FFFFFF', fontSize: 10, fontWeight: '800' },
-  syncPill: { flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(255,255,255,0.14)', borderRadius: radius.pill, paddingHorizontal: 12, height: 32, maxWidth: 120 },
   panel: { borderRadius: radius.lg, padding: space.lg },
-  kpiGrid: { flexDirection: 'row', gap: space.lg },
+  kpiGrid: { flexDirection: 'row', gap: space.sm },
+  kpiCard: { flex: 1, borderRadius: radius.lg, padding: space.md },
   kpiIcon: { width: 26, height: 26, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
   hair: { height: StyleSheet.hairlineWidth },
   seeAll: { flexDirection: 'row', alignItems: 'center', paddingLeft: 12, paddingRight: 6, height: 30, borderRadius: radius.pill },

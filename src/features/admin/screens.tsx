@@ -1,3 +1,5 @@
+import i18n from '@/localization/i18n';
+import { localName } from '@/localization/dynamic';
 import React, { useEffect, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { Button, Icon, Switch, Text } from 'react-native-paper';
@@ -22,18 +24,19 @@ import { remindersEnabled, setReminders } from '@/services/notifications';
 import { useSyncStatus } from '@/services/sync/syncService';
 import { todayEpochDay } from '@/utils/dates';
 import { canPostEntry } from '@/types/roles';
-import { elevation, radius, space, useAppTheme } from '@/theme/theme';
+import { elevation, radius, space, useAppTheme, tracking } from '@/theme/theme';
 
 const alertIcon: Record<Alert['kind'], string> = {
   low_stock: 'package-down', out_of_stock: 'package-variant-remove', customer_overdue: 'account-clock-outline', supplier_due: 'truck-alert-outline',
   delivery_due: 'truck-fast-outline', delivery_overdue: 'truck-alert', owner_payout: 'handshake-outline',
 };
 
-/** Translated one-line text for an alert (business names shown as entered). */
+/** Translated one-line text for an alert. Product names follow the app language; people's names stay as entered. */
 export function alertText(a: Alert, t: TFunction, money: (p: number) => string, day: (d: number) => string) {
+  const product = localName(a.name, undefined, i18n.language?.startsWith('hi') ? 'hi' : 'en');
   switch (a.kind) {
-    case 'low_stock': return t('alert_low_stock', { arg1: a.name, arg2: a.qty ?? 0 });
-    case 'out_of_stock': return t('alert_out_of_stock', { arg1: a.name });
+    case 'low_stock': return t('alert_low_stock', { arg1: product, arg2: a.qty ?? 0 });
+    case 'out_of_stock': return t('alert_out_of_stock', { arg1: product });
     case 'customer_overdue': return t('alert_customer_overdue', { arg1: a.name, arg2: money(a.amount ?? 0), arg3: a.days ?? 0 });
     case 'supplier_due': return t('alert_supplier_due', { arg1: a.name, arg2: money(a.amount ?? 0) });
     case 'delivery_due': return t('alert_delivery_due', { arg1: a.name, arg2: day(a.day ?? 0) });
@@ -49,8 +52,8 @@ export const alertTarget = (a: Alert) =>
 export function useAlerts() {
   const biz = useBiz();
   return useLive(async () => computeAlerts(await getBusinessRepository(), biz.bid, todayEpochDay(), {
-    lowStockThreshold: biz.business.lowStockThreshold, financial: biz.can('view_financial_summary'), orders: biz.can('manage_orders'),
-  }), [biz.bid, biz.role, biz.business.lowStockThreshold]);
+    lowStockThreshold: biz.business.lowStockThreshold, financial: biz.can('view_financial_summary'), orders: biz.can('manage_orders'), division: biz.division,
+  }), [biz.bid, biz.role, biz.business.lowStockThreshold, biz.division]);
 }
 
 export function AlertsScreen() {
@@ -88,7 +91,7 @@ export function AlertsScreen() {
                     <Icon source={alertIcon[a.kind]} size={20} color={c} />
                   </View>
                   <View style={{ flex: 1, marginLeft: space.md }}>
-                    <Text variant="labelSmall" style={{ color: c, fontWeight: '800', textTransform: 'uppercase', letterSpacing: 0.6 }}>{t(`alert_kind_${a.kind}`)}</Text>
+                    <Text variant="labelSmall" style={{ color: c, fontWeight: '800', textTransform: 'uppercase', letterSpacing: tracking(0.6) }}>{t(`alert_kind_${a.kind}`)}</Text>
                     <Text variant="bodyMedium" style={{ marginTop: 2 }}>{alertText(a, t, f.money, f.day)}</Text>
                   </View>
                   <Icon source="chevron-right" size={18} color={theme.colors.outline} />
@@ -164,7 +167,7 @@ export function BackupScreen() {
   };
   const exportCsvs = async () => {
     const repo = await getBusinessRepository();
-    const [products, stock, parties] = await Promise.all([repo.listRecords(biz.bid, 'product'), repo.stockMap(biz.bid), repo.listRecords(biz.bid, 'party')]);
+    const [products, stock, parties] = await Promise.all([repo.listRecords(biz.bid, 'product', { division: biz.division }), repo.stockMap(biz.bid), repo.listRecords(biz.bid, 'party')]);
     await shareCsv(`Products-${stamp()}`, [['id', t('field_product_name'), t('field_sku'), t('field_barcode'), t('ownership'), t('field_qty'), t('field_selling_price'), t('field_purchase_price'), t('label_status')],
       ...products.map((p) => [p.id, p.data.name, p.data.sku, p.data.barcode, p.data.ownership, stock.get(p.id) ?? 0, (p.data.pricePaise / 100).toFixed(2), (p.data.costPaise / 100).toFixed(2), p.active ? 'active' : 'inactive'])]);
     await shareCsv(`Contacts-${stamp()}`, [['id', t('field_name'), t('label_type'), t('field_phone'), t('field_email'), t('field_address'), t('field_gstin')],
@@ -243,14 +246,18 @@ export function MoreScreen() {
     ({ show, icon, title, path, sub, params, badge });
   const sections: [string, string, Tile[]][] = [
     [t('more_daily'), theme.ext.chart[0], [
-      tile(true, 'bell-outline', t('alerts_title'), '/alerts', alerts?.length ? t('alerts_count', { arg1: alerts.length }) : t('alerts_none'), undefined, alerts?.length),
+      // Analytics takes the Alerts tile's place (alerts stay one tap away on the dashboard bell). Staff
+      // who may not see the figures keep the Alerts tile.
+      biz.can('view_financial_summary')
+        ? tile(true, 'chart-box-outline', t('analytics_title'), '/analytics', t('more_analytics_sub'))
+        : tile(true, 'bell-outline', t('alerts_title'), '/alerts', alerts?.length ? t('alerts_count', { arg1: alerts.length }) : t('alerts_none'), undefined, alerts?.length),
       tile(biz.can('manage_sales') || biz.can('view_financial_summary'), 'receipt-text-outline', t('sales_history'), '/sales', t('more_sales_sub')),
       tile(biz.can('manage_orders'), 'truck-delivery-outline', t('orders_title'), '/orders', t('more_orders_sub')),
       tile(canPostEntry(biz.role, 'customer_receipt'), 'cash-plus', t('payment_title_receive'), '/payment', t('more_receive_sub'), { mode: 'receive' }),
     ]],
     [t('more_buying'), theme.ext.chart[1], [
       tile(biz.can('manage_purchases'), 'cart-outline', t('purchases_title'), '/purchases', t('more_purchases_sub')),
-      tile(biz.can('manage_purchases') && biz.allowed.includes('OLD'), 'recycle', t('action_buy_used'), '/second-hand-new', t('more_used_sub')),
+      tile(biz.can('manage_purchases') && biz.allowed.includes('OLD') && biz.division !== 'NEW', 'recycle', t('action_buy_used'), '/second-hand-new', t('more_used_sub')),
       tile(biz.can('manage_consignment') || biz.can('view_financial_summary'), 'handshake-outline', t('consignments_title'), '/consignments', t('more_consignment_sub')),
       tile(canPostEntry(biz.role, 'supplier_payment'), 'cash-minus', t('payment_title_pay'), '/payment', t('more_pay_sub'), { mode: 'pay' }),
     ]],
@@ -274,11 +281,11 @@ export function MoreScreen() {
         style={[moreStyles.profile, { backgroundColor: theme.colors.surface, shadowColor: theme.ext.shadow, borderColor: theme.colors.outlineVariant, borderWidth: theme.dark ? StyleSheet.hairlineWidth : 0 }, elevation[1]]}>
         <Avatar name={name} size={52} />
         <View style={{ flex: 1, marginLeft: space.md }}>
-          <Text variant="titleMedium" numberOfLines={1} style={{ fontWeight: '800', letterSpacing: -0.2 }}>{name}</Text>
+          <Text variant="titleMedium" numberOfLines={1} style={{ fontWeight: '800', letterSpacing: tracking(-0.2) }}>{name}</Text>
           <Text variant="bodySmall" numberOfLines={1} style={{ color: theme.colors.onSurfaceVariant }}>{biz.session.user.email}</Text>
           <View style={{ flexDirection: 'row', gap: space.xs, marginTop: space.sm, flexWrap: 'wrap' }}>
             <StatusChip label={t(`role_${biz.role}`)} tone="info" />
-            <StatusChip label={biz.both ? t('division_both') : t(`division_${biz.allowed[0]}`)} tone="neutral" />
+            <StatusChip label={biz.allowed.length > 1 ? t('division_both') : t(`division_${biz.allowed[0]}`)} tone="neutral" />
           </View>
         </View>
         <Icon source="chevron-right" size={20} color={theme.colors.outline} />
@@ -288,7 +295,7 @@ export function MoreScreen() {
         if (!shown.length) return null;
         return (
           <Rise key={title} order={si}>
-            <Text variant="titleMedium" style={{ color: theme.colors.onBackground, fontWeight: '800', letterSpacing: -0.2, marginTop: space.md, marginBottom: space.sm }}>{title}</Text>
+            <Text variant="titleMedium" style={{ color: theme.colors.onBackground, fontWeight: '800', letterSpacing: tracking(-0.2), marginTop: space.md, marginBottom: space.sm }}>{title}</Text>
             <View style={moreStyles.grid}>
               {shown.map((x) => (
                 <PressableScale key={x.path + (x.params ? JSON.stringify(x.params) : '')} onPress={() => router.push({ pathname: x.path as never, params: x.params })} scaleTo={0.96}

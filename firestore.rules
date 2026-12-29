@@ -186,7 +186,9 @@ service cloud.firestore {
           && d.lowStockThreshold is int && d.lowStockThreshold >= 0 && d.lowStockThreshold <= 9999
           && (d.get('defaultTaxBps', 0) is int && d.get('defaultTaxBps', 0) >= 0 && d.get('defaultTaxBps', 0) <= 2800)
           && optString(d.get('invoiceNote', null), 300)
-          && optString(d.get('upiId', null), 60);
+          && optString(d.get('upiId', null), 60)
+          // App-wide furniture mode (owner's choice in Settings). Missing = Combined.
+          && d.get('furnitureMode', 'ALL') in ['ALL', 'NEW', 'OLD'];
       }
 
       allow get: if isMember(bid);
@@ -198,7 +200,7 @@ service cloud.firestore {
 
       allow update: if isOwner(bid)
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['name', 'address', 'phone', 'email', 'gstin', 'invoicePrefix', 'lowStockThreshold', 'defaultTaxBps', 'invoiceNote', 'upiId', 'updatedAt'])
+             .hasOnly(['name', 'address', 'phone', 'email', 'gstin', 'invoicePrefix', 'lowStockThreshold', 'defaultTaxBps', 'invoiceNote', 'upiId', 'furnitureMode', 'updatedAt'])
         && validBusiness(request.resource.data);
       allow delete: if false;
 

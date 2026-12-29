@@ -8,6 +8,9 @@ import { can } from '@/types/roles';
 import { useAppTheme } from '@/theme/theme';
 import { AppTabBar } from '@/components/AppTabBar';
 
+/** Dashboard is the starting tab (also for Expo Router's initial state). */
+export const unstable_settings = { initialRouteName: 'dashboard' };
+
 /** Bottom tabs on phones; a side rail on tablets / landscape (≥ 600 dp). Tabs follow the user's role. */
 export default function TabsLayout() {
   const { t } = useTranslation();
@@ -33,14 +36,14 @@ export default function TabsLayout() {
         sceneStyle: { backgroundColor: theme.colors.background },
       }}
     >
-      <Tabs.Screen name="dashboard" options={{ title: t('nav_dashboard'), tabBarIcon: icon('view-dashboard-outline') }} />
+      {/* Order: Sales · Stock · Dashboard (raised centre, the default tab) · Parties · More. */}
+      <Tabs.Protected guard={can(role, 'manage_sales') || can(role, 'view_financial_summary')}>
+        <Tabs.Screen name="pos" options={{ title: t('nav_sales'), tabBarIcon: icon('receipt-text-outline') }} />
+      </Tabs.Protected>
       <Tabs.Protected guard={can(role, 'view_inventory')}>
         <Tabs.Screen name="inventory" options={{ title: t('nav_stock'), tabBarIcon: icon('sofa-outline') }} />
       </Tabs.Protected>
-      {/* Sell sits in the middle of the bar as the raised primary action (AppTabBar). */}
-      <Tabs.Protected guard={can(role, 'manage_sales')}>
-        <Tabs.Screen name="pos" options={{ title: t('nav_sell'), tabBarIcon: icon('point-of-sale') }} />
-      </Tabs.Protected>
+      <Tabs.Screen name="dashboard" options={{ title: t('nav_dashboard'), tabBarIcon: icon('view-dashboard') }} />
       <Tabs.Protected guard={parties}>
         <Tabs.Screen name="parties" options={{ title: t('nav_parties'), tabBarIcon: icon('account-multiple-outline') }} />
       </Tabs.Protected>

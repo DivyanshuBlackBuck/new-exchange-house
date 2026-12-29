@@ -18,7 +18,8 @@ export default function RootLayout() {
   const phase = useSession((s) => s.phase);
   const businessId = useSession((s) => (s.phase === 'ready' ? s.session?.business?.id : undefined));
   const themeMode = usePreferences((s) => s.prefs.theme);
-  const theme = useResolvedTheme(themeMode);
+  const language = usePreferences((s) => s.prefs.language);
+  const theme = useResolvedTheme(themeMode, language);
 
   useEffect(() => useSession.getState().start(), []);
   useEffect(() => {
